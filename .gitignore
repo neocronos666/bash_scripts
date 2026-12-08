@@ -4,3 +4,7 @@ tweaks/linux-kernel/.cfgs/
 *.deb
 *.changes
 *.buildinfo
+server
+
+# JUDAS - Proyecto privado
+/seguridad/judas/

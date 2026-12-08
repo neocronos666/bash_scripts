@@ -134,7 +134,11 @@ while true; do
         echo -e "   ⚯ ${NC} Que tenga un buen "
         sleep 0.1
         clear
-        echo -e "   ✳️ ${YELLOW} Que tenga un buen dia!!!"
+        echo -e "   ✳️ ${YELLOW} Que tenga un buen dia!!!"        
+	echo -e ""
+	sleep 0.3
+	echo -e " ${GREEN} [TIP] ${NC}Puede usar el comando ${YELLOW}ayucom${NC} para recibir ayuda de un comando de BASH"
+
         exit 0
     fi
 #----------
