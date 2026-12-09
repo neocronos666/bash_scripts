@@ -1,19 +1,29 @@
-# EEM — ayuda del prototipo 0.0.1
+# EEM — ayuda 0.0.3
 
-Demo interactiva en memoria. No instala paquetes, no crea ~/.eem, no conecta
-a equipos, no activa hardware y no conserva cambios al salir.
+Prototipo de configuración local. Detecta dispositivos reales y guarda
+los roles y el catálogo habilitado en ~/.eem/config/catalog-v1.tsv.
+No instala paquetes ni servicios, no conecta equipos, no captura ni graba
+audio o video. El perfil de monitoreo es solamente un valor de configuración.
 
-1 y 2: simular instalación/modificación independiente por rol.
-3 y 4: alternar estado sin perder dispositivos configurados.
-5: probar el selector Fastspy (requiere ambos roles activos en esta demo).
-6: simular desinstalación de un rol.
-0: salir; *: volver; ?: ayuda.
+1) Instalar/Modificar servidor: elegir perfil y dispositivos.
+2) Instalar/Modificar cliente: registrar rol local.
+3 y 4) Activar/Inactivar: conservar el catálogo y el perfil.
+5) Fastspy: simular la selección local (ambos roles activos).
+6) Desinstalar rol: quitar su configuración del catálogo; no borrar directorios.
+0) Salir; *) Volver; ?) Ayuda.
 
-Configuración: se permiten varios dispositivos de cada tipo.
-Sesión: como máximo una cámara, un micrófono y una salida.
-Ejemplo: configurar 1 2 3 4 5, luego seleccionar 1 3 4 en Fastspy.
-4 5 se rechaza por duplicar cámaras. Todos aparece solo si no hay
-tipos repetidos en el selector de sesión. En configuración permite
-habilitar el catálogo completo.
+En configuración se pueden habilitar varios dispositivos del mismo tipo.
+En Fastspy se admite como máximo uno de cada tipo. Todos aparece en
+Fastspy únicamente cuando no hay tipos repetidos entre los disponibles.
+Los números se separan con espacios. Los dispositivos desconectados no
+se sustituyen por otros. Al modificar el catálogo, la nueva selección
+reemplaza la anterior: conectar antes los dispositivos que se quieran conservar.
 
-Los nombres y equipos son ficticios. No hay motor multimedia.
+Detección: pactl para entradas y salidas de audio; v4l2-ctl para cámaras.
+Se omiten fuentes .monitor y nodos de video sin formatos de captura.
+Si falta una herramienta o no hay sesión de audio, el catálogo detectado
+puede ser incompleto. No se instalan dependencias automáticamente.
+
+Los estados activo/inactivo representan configuración, no servicios en ejecución.
+La instalación real, desinstalación completa, inventario remoto y motor
+multimedia quedan pendientes.
