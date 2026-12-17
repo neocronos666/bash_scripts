@@ -95,3 +95,15 @@ ejecutar_pty $'5\n2\nfallo\n\n0\n'
 grep -q 'No se completó la sesión SSH' "$TMP/salida"
 grep -q 'Equipo: Local' "$TMP/salida"
 printf 'OK recuperación tras error de conexión\n'
+
+
+# La nueva operación usa exactamente el mismo menú en el equipo remoto.
+mkdir -p "$TMP/remote/emulacion/Juego/Hijo"
+touch "$TMP/remote/emulacion/Juego.7z.001" "$TMP/remote/emulacion/Juego.7z.002" "$TMP/remote/emulacion/Juego/Hijo.zip"
+ejecutar_pty $'~/emulacion\n6\n7\n1\n1\n\n0\n' --ssh mi-alias
+grep -q 'Completados: 2' "$TMP/salida"
+[[ -f "$TMP/remote/emulacion/.DUPLICADOS/Juego---partes/Juego.7z.001" ]]
+[[ -f "$TMP/remote/emulacion/.DUPLICADOS/Juego---partes/Juego.7z.002" ]]
+[[ -f "$TMP/remote/emulacion/Juego/Hijo.zip" && -d "$TMP/remote/emulacion/Juego/Hijo" ]]
+comprobar_limpieza
+printf 'OK comprimidos remotos, partes y poda recursiva\n'

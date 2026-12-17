@@ -4,7 +4,7 @@ set -o errexit
 set -o pipefail
 set -o nounset
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 DUP_DIR=".DUPLICADOS"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 LIB_DIR="$SCRIPT_DIR/../../.lib"
@@ -18,10 +18,11 @@ if [[ ! -t 1 || -n ${NO_COLOR:-} || ${TERM:-dumb} == dumb ]]; then
 fi
 
 declare -a ARCHIVOS=() ORIGENES=() DESTINOS=() ACCIONES=() REFERENCIAS=()
-declare -A RESERVADOS=()
+declare -A RESERVADOS=() GRUPOS_COMPRIMIDOS=()
 MODO="" FRASE="" DIRECTORIO="." ORIGEN="" DESTINO=""
 RECURSIVO=0 INSENSIBLE=0 COPIAR=1 SIMULAR=0 CONFIRMADO=0
 SESION_REMOTA=0
+DUP_COMPRIMIDO=-1
 
 ########################################
 # INTERFAZ
@@ -53,12 +54,15 @@ Uso:
   deduplicar.sh --ignorar-mayusculas FRASE [DIRECTORIO] [--copiar|--mover]
   deduplicar.sh --unir ORIGEN DESTINO [-i]
   deduplicar.sh --hash [DIRECTORIO]
+  deduplicar.sh --comprimidos [DIRECTORIO] --mover-comprimido|--mover-carpeta
   deduplicar.sh --ssh ALIAS|USUARIO@IP           Abrir menú remoto
   deduplicar.sh --help
 
 Opciones:
   -r, --recursivo       Incluir subdirectorios (por defecto, solo el nivel actual).
   -i                   Ignorar mayúsculas en la unión.
+  --mover-comprimido   Cuarentena de archivos comprimidos (modo comprimidos).
+  --mover-carpeta      Cuarentena de carpetas extraídas (modo comprimidos).
   --copiar             Copiar coincidencias por frase (predeterminado).
   --mover              Mover coincidencias por frase.
   --dry-run            Mostrar el plan sin modificar archivos.
@@ -75,13 +79,22 @@ Reglas:
   • El hash conserva el primer nombre en orden alfabético byte a byte (C);
     si coinciden los nombres, conserva la primera ruta. Usa tamaño y SHA-256,
     verificando el contenido con cmp antes de mover.
+  • Comprimidos: compara el nombre base exacto con una carpeta hermana.
+    La extensión es insensible a mayúsculas (ZIP, RAR, 7z, TAR.GZ, etc.).
+    Reconoce .partN.rar, .partN.7z, .partN.zip, .7z.001, .rar.001,
+    .zip.001, .r00 junto a .rar y .z01 junto a .zip.
+    Agrupa los volúmenes disponibles sin renombrarlos dentro de la cuarentena.
+    Avisa si el conjunto parece incompleto; no puede certificar su integridad
+    ni detectar el último volumen por nombre. No abre ni extrae archivos.
+    En modo recursivo no se entra en ninguna carpeta que tenga comprimido
+    homónimo, incluso si el conjunto de partes parece incompleto.
   • No se sobrescribe: las colisiones en .DUPLICADOS reciben sufijos ---2, ---3...
   • No ejecutar mientras otros procesos están modificando los mismos archivos.
   • En el menú, opción 5: elegir directorio local o abrir una sesión SSH.
     Se utiliza la configuración normal de OpenSSH (alias, usuario, clave,
     puerto, agente, ProxyJump o contraseña). Las contraseñas se ingresan
     únicamente en el propio SSH; no se guardan en el script.
-  • En remoto se ejecutan los mismos cuatro modos sobre los archivos del
+  • En remoto se ejecutan los mismos cinco modos sobre los archivos del
     servidor. Solo se transfiere el código temporal, nunca los archivos
     que se analizan. Las dos rutas de una unión pertenecen al mismo equipo.
   • Menú: 0 salir, * volver, ? ayuda. Salir del menú SSH vuelve al local.
@@ -141,7 +154,7 @@ ruta_segura() {
 }
 
 plan_reiniciar() {
-    ORIGENES=() DESTINOS=() ACCIONES=() REFERENCIAS=() RESERVADOS=()
+    ORIGENES=() DESTINOS=() ACCIONES=() REFERENCIAS=() RESERVADOS=() GRUPOS_COMPRIMIDOS=()
 }
 
 plan_agregar() {
@@ -244,11 +257,164 @@ plan_hash() {
 }
 
 ########################################
+# COMPRIMIDOS Y CARPETAS EXTRAÍDAS
+########################################
+# Devuelve base exacta, familia y número (si es un volumen).
+# Solo se interpreta la extensión: no se adivinan partes sin extensión conocida.
+comprimido_nombre() {
+    local nombre=$1 minus
+    local -n salida_base=$2 salida_familia=$3 salida_numero=$4
+    minus=${nombre,,}; salida_numero=""
+    if [[ $minus =~ ^(.+)\.part([0-9]+)\.(rar|7z|7zip|zip)$ ]]; then
+        salida_base=${nombre:0:${#BASH_REMATCH[1]}}
+        salida_numero=${BASH_REMATCH[2]}; salida_familia="part-${BASH_REMATCH[3]}"
+    elif [[ $minus =~ ^(.+)\.(rar|7z|7zip|zip)\.([0-9]{3,})$ ]]; then
+        salida_base=${nombre:0:${#BASH_REMATCH[1]}}
+        salida_familia="num-${BASH_REMATCH[2]}"; salida_numero=${BASH_REMATCH[3]}
+    elif [[ $minus =~ ^(.+)\.([rz])([0-9]{2})$ ]]; then
+        salida_base=${nombre:0:${#BASH_REMATCH[1]}}
+        salida_familia="leg-${BASH_REMATCH[2]}"; salida_numero=${BASH_REMATCH[3]}
+    elif [[ $minus =~ ^(.+)\.(tar\.(gz|bz2|xz|zst|lz|lzma))$ ]]; then
+        salida_base=${nombre:0:${#BASH_REMATCH[1]}}
+        salida_familia="simple-${BASH_REMATCH[2]}"
+    elif [[ $minus =~ ^(.+)\.(zip|rar|7z|7zip|tar|tgz|tbz|tbz2|txz|tzst|gz|bz2|xz|zst|lz|lzma|cab|arj|lha|lzh|ace)$ ]]; then
+        salida_base=${nombre:0:${#BASH_REMATCH[1]}}
+        salida_familia="simple-${BASH_REMATCH[2]}"
+    else
+        return 1
+    fi
+    [[ -n $salida_base ]]
+}
+
+# Reservar una carpeta exclusiva para los volúmenes conserva sus nombres y
+# evita mezclar conjuntos de distintos directorios o con cuarentenas previas.
+comprimido_reservar_grupo() {
+    local base=$1 candidato contador=2
+    local -n grupo_resultado=$2
+    candidato="$DESTINO/$DUP_DIR/$base---partes"
+    local inicial=$candidato
+    while existe "$candidato" || [[ ${RESERVADOS["$candidato"]+x} ]]; do
+        candidato="$inicial---$contador"
+        ((contador+=1))
+    done
+    local LC_ALL=C nombre=${candidato##*/}
+    if (( ${#nombre} > 255 )); then
+        ui_error "Nombre del grupo demasiado largo: $nombre"; return 1
+    fi
+    ruta_segura "$DESTINO" "$candidato" || return 1
+    RESERVADOS["$candidato"]=1; GRUPOS_COMPRIMIDOS["$candidato"]=1
+    grupo_resultado=$candidato
+}
+
+comprimido_plan_par() {
+    local carpeta=$1
+    local -n par_rutas=$2 par_familias=$3 par_numeros=$4
+    shift 4
+    local i familia numero clave indice inicio cantidad maximo advertir multipart=0 grupo archivo
+    local -A presentes=() cuenta=() max_partes=() vistos=() raro=()
+    # Todos los formatos que coinciden con esta carpeta hermana forman un par.
+    for i in "$@"; do
+        familia=${par_familias[i]}
+        presentes["$familia"]=1
+        [[ $familia != simple-* ]] || continue
+        multipart=1
+        numero=${par_numeros[i]}
+        # Limitar la aritmética a números seguros; nunca evaluar texto libre.
+        while [[ $numero == 0?* ]]; do numero=${numero:1}; done
+        if (( ${#numero} > 6 )); then raro["$familia"]=1; continue; fi
+        indice=$((10#$numero))
+        clave="$familia:$indice"
+        if [[ ${vistos["$clave"]+x} ]]; then raro["$familia"]=1; continue; fi
+        vistos["$clave"]=1
+        cuenta["$familia"]=$((${cuenta["$familia"]:-0}+1))
+        maximo=${max_partes["$familia"]:-0}
+        if (( indice > maximo )); then max_partes["$familia"]=$indice; fi
+    done
+    for familia in "${!presentes[@]}"; do
+        [[ $familia != simple-* ]] || continue
+        inicio=1; advertir=0
+        case $familia in
+            leg-r)
+                inicio=0
+                [[ ${presentes[simple-rar]+x} ]] || advertir=1 ;;
+            leg-z)
+                [[ ${presentes[simple-zip]+x} ]] || advertir=1 ;;
+            *)
+                # Una sola parte numerada no acredita un conjunto completo.
+                (( ${cuenta["$familia"]:-0} >= 2 )) || advertir=1 ;;
+        esac
+        cantidad=${cuenta["$familia"]:-0}
+        maximo=${max_partes["$familia"]:-0}
+        if [[ ${raro["$familia"]+x} || ! ${vistos["$familia:$inicio"]+x} ]] ||
+           (( cantidad != maximo - inicio + 1 )); then advertir=1; fi
+        if (( advertir )); then
+            printf '%b[AVISO] Multipartes posiblemente incompleto (%s): %q. Se permiten las partes disponibles.%b\n' \
+                "$YELLOW" "$familia" "$carpeta" "$NC"
+        fi
+    done
+    if (( multipart )); then
+        printf '%b[AVISO] No se verifica el contenido ni si existe un volumen final faltante: %q.%b\n' \
+            "$YELLOW" "$carpeta" "$NC"
+    fi
+    if (( DUP_COMPRIMIDO )); then
+        grupo="$DESTINO/$DUP_DIR"
+        if (( multipart )); then comprimido_reservar_grupo "${carpeta##*/}" grupo || return 1; fi
+        for i in "$@"; do
+            archivo=${par_rutas[i]}
+            plan_agregar "$archivo" "$grupo/${archivo##*/}" mover "$carpeta" || return 1
+        done
+    else
+        # Se mueve la carpeta una única vez, aunque haya muchos volúmenes.
+        plan_agregar "$carpeta" "$DESTINO/$DUP_DIR/${carpeta##*/}" mover-carpeta "${par_rutas[$1]}" || return 1
+    fi
+}
+
+plan_comprimidos() {
+    local padre item base familia numero i cursor=0 temporal directorio
+    local -a pendientes=("$DESTINO") hijos=() archivos=() formatos=() numeros=() indices=()
+    local -A grupos=()
+    # Recorrido por niveles: primero se identifican pares entre hermanos;
+    # nunca se visita el interior de una carpeta que ya tiene un comprimido.
+    while (( cursor < ${#pendientes[@]} )); do
+        padre=${pendientes[cursor]}; ((cursor+=1))
+        temporal=$(crear_temporal deduplicar-comprimidos) || return 1
+        if ! find "$padre" -mindepth 1 -maxdepth 1 \
+            \( -type d -name "$DUP_DIR" -prune \) -o \
+            \( -type f -o -type d \) -print0 | LC_ALL=C sort -z > "$temporal"; then
+            rm -f -- "$temporal"; ui_error "Inventario incompleto: $padre"; return 1
+        fi
+        mapfile -d '' -t hijos < "$temporal"; rm -f -- "$temporal"
+        archivos=(); formatos=(); numeros=(); grupos=()
+        for item in "${hijos[@]}"; do
+            [[ -f $item && ! -L $item ]] || continue
+            if comprimido_nombre "${item##*/}" base familia numero; then
+                i=${#archivos[@]}
+                archivos+=("$item"); formatos+=("$familia"); numeros+=("$numero")
+                grupos["$base"]="${grupos["$base"]:-} $i"
+            fi
+        done
+        for directorio in "${hijos[@]}"; do
+            [[ -d $directorio && ! -L $directorio ]] || continue
+            base=${directorio##*/}
+            if [[ ${grupos["$base"]+x} ]]; then
+                # La lista contiene exclusivamente índices numéricos internos.
+                read -r -a indices <<< "${grupos["$base"]}"
+                comprimido_plan_par "$directorio" archivos formatos numeros "${indices[@]}" || return 1
+            elif (( RECURSIVO )); then
+                pendientes+=("$directorio")
+            fi
+        done
+    done
+}
+
+########################################
 # EJECUCIÓN
 ########################################
 plan_mostrar() {
     local i
-    printf '\n%bPlan: %d archivo(s)%b\n' "$CYAN" "${#ORIGENES[@]}" "$NC"
+    local etiqueta='archivo(s)'
+    [[ $MODO != comprimidos ]] || etiqueta='elemento(s)'
+    printf '\n%bPlan: %d %s%b\n' "$CYAN" "${#ORIGENES[@]}" "$etiqueta" "$NC"
     for i in "${!ORIGENES[@]}"; do
         printf '  [%s] %q → %q\n' "${ACCIONES[i]}" "${ORIGENES[i]}" "${DESTINOS[i]}"
     done
@@ -268,26 +434,62 @@ copiar_seguro() {
     return 1
 }
 
+plan_validar_item() {
+    local raiz=$1 archivo=$2 objetivo=$3 accion=$4 referencia=$5
+    ruta_segura "$raiz" "$archivo" && ruta_segura "$DESTINO" "$objetivo" &&
+        ! existe "$objetivo" && [[ ! -L $archivo ]] || return 1
+    if [[ $accion == mover-carpeta ]]; then
+        [[ -d $archivo ]] || return 1
+    else
+        [[ -f $archivo ]] || return 1
+    fi
+    [[ -n $referencia ]] || return 0
+    ruta_segura "$raiz" "$referencia" && [[ ! -L $referencia ]] || return 1
+    if [[ $MODO == comprimidos ]]; then
+        if [[ $accion == mover-carpeta ]]; then [[ -f $referencia ]]; else [[ -d $referencia ]]; fi
+    else
+        [[ -f $referencia ]] && cmp -s -- "$referencia" "$archivo"
+    fi
+}
+
 plan_ejecutar() {
-    local i archivo objetivo referencia ejecutados=0 fallos=0
+    local i archivo objetivo referencia padre grupo ejecutados=0 fallos=0
+    local -A grupos_creados=()
     local total=${#ORIGENES[@]} raiz
     raiz=$DESTINO
     [[ $MODO != unir ]] || raiz=$ORIGEN
+    # Prevalidar el plan completo antes de mover partes o carpetas.
+    if [[ $MODO == comprimidos ]]; then
+        for grupo in "${!GRUPOS_COMPRIMIDOS[@]}"; do
+            if existe "$grupo"; then
+                ui_error "El destino de un grupo cambió; operación cancelada: $grupo"; return 1
+            fi
+        done
+        for i in "${!ORIGENES[@]}"; do
+            if ! plan_validar_item "$raiz" "${ORIGENES[i]}" "${DESTINOS[i]}" "${ACCIONES[i]}" "${REFERENCIAS[i]}"; then
+                ui_error "El plan cambió; no se movió ningún elemento: ${ORIGENES[i]}"
+                return 1
+            fi
+        done
+    fi
     for i in "${!ORIGENES[@]}"; do
         archivo=${ORIGENES[i]}; objetivo=${DESTINOS[i]}; referencia=${REFERENCIAS[i]}
         printf '  [%d/%d] %q\n' "$((i+1))" "$total" "$archivo"
-        if ! ruta_segura "$raiz" "$archivo" || [[ ! -f $archivo || -L $archivo ]] ||
-           ! ruta_segura "$DESTINO" "$objetivo" || existe "$objetivo"; then
-            ui_error "El origen o destino cambió; se conserva el archivo."
-            ((fallos+=1)); continue
+        if ! plan_validar_item "$raiz" "$archivo" "$objetivo" "${ACCIONES[i]}" "$referencia"; then
+            ui_error "El origen, referencia o destino cambió; se conserva el elemento."
+            ((fallos+=1)); [[ $MODO != comprimidos ]] || break; continue
         fi
-        if [[ -n $referencia ]] &&
-           { ! ruta_segura "$raiz" "$referencia" || [[ ! -f $referencia || -L $referencia ]] ||
-             ! cmp -s -- "$referencia" "$archivo"; }; then
-            ui_error "El original cambió; se conserva el archivo."
-            ((fallos+=1)); continue
+        padre=${objetivo%/*}
+        if [[ ${GRUPOS_COMPRIMIDOS["$padre"]+x} && ! ${grupos_creados["$padre"]+x} ]]; then
+            # mkdir sin -p reserva el grupo de forma exclusiva en ejecución.
+            if ! mkdir -p -- "${padre%/*}" || ! mkdir -- "$padre"; then
+                ui_error "No se pudo reservar el grupo de volúmenes: $padre"
+                ((fallos+=1)); break
+            fi
+            grupos_creados["$padre"]=1
+        elif ! mkdir -p -- "$padre"; then
+            ((fallos+=1)); [[ $MODO != comprimidos ]] || break; continue
         fi
-        if ! mkdir -p -- "${objetivo%/*}"; then ((fallos+=1)); continue; fi
         if [[ ${ACCIONES[i]} == copiar ]]; then
             if copiar_seguro "$archivo" "$objetivo"; then ((ejecutados+=1)); else ((fallos+=1)); fi
         else
@@ -296,11 +498,16 @@ plan_ejecutar() {
             if mv -nT -- "$archivo" "$objetivo" && ! existe "$archivo"; then
                 ((ejecutados+=1))
             else
-                ui_error "No se movió el archivo: $archivo"; ((fallos+=1))
+                ui_error "No se movió el elemento: $archivo"; ((fallos+=1))
+                [[ $MODO != comprimidos ]] || break
             fi
         fi
     done
     printf '\n%bCompletados: %d%b  |  %bFallos: %d%b\n' "$GREEN" "$ejecutados" "$NC" "$RED" "$fallos" "$NC"
+    if [[ $MODO == comprimidos ]] && (( fallos > 0 )); then
+        printf '%b[AVISO] Plan interrumpido. Pendientes: %d; los movimientos completados se conservan. Revisá los grupos antes de reintentar.%b\n' \
+            "$YELLOW" "$((total-ejecutados-fallos))" "$NC"
+    fi
     (( fallos == 0 ))
 }
 
@@ -318,6 +525,7 @@ ejecutar_modo() {
         frase) plan_frase || return 1 ;;
         unir) plan_unir || return 1 ;;
         hash) plan_hash || return 1 ;;
+        comprimidos) plan_comprimidos || return 1 ;;
         *) return 2 ;;
     esac
     plan_mostrar
@@ -459,6 +667,7 @@ ui_menu() {
             ui_item 5 'Cambiar directorio de trabajo (Local / SSH)'
         fi
         ui_item 6 'Alternar recorrido recursivo'
+        ui_item 7 'Separar comprimidos y carpetas extraídas'
         ui_item '?' 'Ayuda'
         if (( SESION_REMOTA )); then ui_item 0 'Salir de SSH y volver al local'; else ui_item 0 'Salir'; fi
         printf '\n    %b[TIP]%b Los duplicados se guardan en %s/\n' "$GREEN" "$NC" "$DUP_DIR"
@@ -498,6 +707,12 @@ ui_menu() {
                     ssh_sesion "$host" || { ui_error 'No se completó la sesión SSH.'; ui_pausa; }
                 fi ;;
             6) RECURSIVO=$((1-RECURSIVO)) ;;
+            7)
+                ui_cabecera; MODO=comprimidos
+                printf '%b¿Qué considerás duplicado?%b Se compara el nombre, no el contenido.\n' "$YELLOW" "$NC"
+                ui_elegir DUP_COMPRIMIDO 'Comprimido(s) — conservar carpeta' 'Carpeta — conservar comprimido(s)' || continue
+                ejecutar_modo || ui_error 'Operación incompleta.'
+                ui_pausa ;;
             '?') ui_cabecera; ui_ayuda; ui_pausa ;;
             0) return 0 ;;
             *) ui_error 'Opción inválida.'; ui_pausa ;;
@@ -516,7 +731,7 @@ cli() {
                 [[ -z $MODO && $# -gt 0 ]] || { ui_error 'Falta frase o hay más de un modo.'; return 2; }
                 MODO=frase; FRASE=$1; shift
                 [[ $opcion == --literal ]] || INSENSIBLE=1 ;;
-            --unir|--hash)
+            --unir|--hash|--comprimidos)
                 [[ -z $MODO ]] || { ui_error 'Seleccioná un único modo.'; return 2; }
                 MODO=${opcion#--} ;;
             -r|--recursivo) RECURSIVO=1 ;;
@@ -525,6 +740,10 @@ cli() {
                 (( ! accion_definida )) || { ui_error 'Seleccioná copiar o mover, no ambos.'; return 2; }
                 accion_definida=1; COPIAR=1
                 [[ $opcion == --copiar ]] || COPIAR=0 ;;
+            --mover-comprimido|--mover-carpeta)
+                (( DUP_COMPRIMIDO == -1 )) || { ui_error 'Seleccioná un único tipo de duplicado.'; return 2; }
+                DUP_COMPRIMIDO=1
+                [[ $opcion == --mover-comprimido ]] || DUP_COMPRIMIDO=0 ;;
             --dry-run) SIMULAR=1 ;;
             -y|--yes) CONFIRMADO=1 ;;
             --) opciones=0 ;;
@@ -532,7 +751,14 @@ cli() {
             *) args+=("$opcion") ;;
         esac
     done
+    if [[ $MODO != comprimidos ]] && (( DUP_COMPRIMIDO != -1 )); then
+        ui_error 'La elección comprimido/carpeta solo se admite en --comprimidos.'; return 2
+    fi
     case $MODO in
+        comprimidos)
+            (( ${#args[@]} <= 1 && ! accion_definida && ! INSENSIBLE && DUP_COMPRIMIDO >= 0 )) ||
+                { ui_error 'Uso: --comprimidos [DIRECTORIO] --mover-comprimido|--mover-carpeta'; return 2; }
+            DIRECTORIO=${args[0]:-.} ;;
         frase|hash)
             (( ${#args[@]} <= 1 )) || { ui_error 'Se admite un directorio.'; return 2; }
             DIRECTORIO=${args[0]:-.}
