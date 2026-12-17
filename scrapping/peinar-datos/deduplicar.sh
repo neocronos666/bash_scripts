@@ -4,7 +4,7 @@ set -o errexit
 set -o pipefail
 set -o nounset
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 DUP_DIR=".DUPLICADOS"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 LIB_DIR="$SCRIPT_DIR/../../.lib"
@@ -21,6 +21,7 @@ declare -a ARCHIVOS=() ORIGENES=() DESTINOS=() ACCIONES=() REFERENCIAS=()
 declare -A RESERVADOS=()
 MODO="" FRASE="" DIRECTORIO="." ORIGEN="" DESTINO=""
 RECURSIVO=0 INSENSIBLE=0 COPIAR=1 SIMULAR=0 CONFIRMADO=0
+SESION_REMOTA=0
 
 ########################################
 # INTERFAZ
@@ -32,6 +33,11 @@ ui_cabecera() {
     printf '%b🔰  ╭──────────────────────────────────────────────╮\n' "$CYAN"
     printf '    │          %bPEINAR DATOS · DEDUPLICAR%b           │\n' "$NC" "$CYAN"
     printf '    ╰──╥───────────────────────────────────────────╯%b\n' "$NC"
+    if (( SESION_REMOTA )); then
+        printf '       ║ %bEquipo SSH:%b %q\n' "$YELLOW" "$NC" "${HOSTNAME:-remoto}"
+    else
+        printf '       ║ %bEquipo:%b Local (%q)\n' "$GREEN" "$NC" "${HOSTNAME:-local}"
+    fi
     printf '       ║ %bDirectorio:%b %q\n' "$GREEN" "$NC" "$DIRECTORIO"
     printf '       ║ %bRecursivo:%b %s    v%s\n' "$GREEN" "$NC" "$([[ $RECURSIVO == 1 ]] && printf Sí || printf No)" "$VERSION"
     printf '%b       ╙───────────────────────────────────────────╾%b\n' "$CYAN" "$NC"
@@ -47,6 +53,7 @@ Uso:
   deduplicar.sh --ignorar-mayusculas FRASE [DIRECTORIO] [--copiar|--mover]
   deduplicar.sh --unir ORIGEN DESTINO [-i]
   deduplicar.sh --hash [DIRECTORIO]
+  deduplicar.sh --ssh ALIAS|USUARIO@IP           Abrir menú remoto
   deduplicar.sh --help
 
 Opciones:
@@ -70,7 +77,14 @@ Reglas:
     verificando el contenido con cmp antes de mover.
   • No se sobrescribe: las colisiones en .DUPLICADOS reciben sufijos ---2, ---3...
   • No ejecutar mientras otros procesos están modificando los mismos archivos.
-  • Menú: 0 salir, * volver, ? ayuda.
+  • En el menú, opción 5: elegir directorio local o abrir una sesión SSH.
+    Se utiliza la configuración normal de OpenSSH (alias, usuario, clave,
+    puerto, agente, ProxyJump o contraseña). Las contraseñas se ingresan
+    únicamente en el propio SSH; no se guardan en el script.
+  • En remoto se ejecutan los mismos cuatro modos sobre los archivos del
+    servidor. Solo se transfiere el código temporal, nunca los archivos
+    que se analizan. Las dos rutas de una unión pertenecen al mismo equipo.
+  • Menú: 0 salir, * volver, ? ayuda. Salir del menú SSH vuelve al local.
 HELP
 }
 
@@ -80,8 +94,13 @@ HELP
 ruta_canonica() {
     # NUL evita perder saltos de línea al final de rutas válidas.
     local -n salida=$2
-    [[ -d $1 ]] || { ui_error "No existe el directorio: $1"; return 1; }
-    IFS= read -r -d '' salida < <(realpath -ez -- "$1") ||
+    local entrada=$1
+    case $entrada in
+        '~') entrada=$HOME ;;
+        '~/'*) entrada="$HOME/${entrada:2}" ;;
+    esac
+    [[ -d $entrada ]] || { ui_error "No existe el directorio: $entrada"; return 1; }
+    IFS= read -r -d '' salida < <(realpath -ez -- "$entrada") ||
         { ui_error "No se pudo resolver el directorio: $1"; return 1; }
     if [[ $salida == / || $salida == */"$DUP_DIR" || $salida == */"$DUP_DIR"/* ]]; then
         ui_error "No se admite trabajar en / ni dentro de $DUP_DIR."
@@ -328,6 +347,66 @@ ejecutar_modo() {
 }
 
 ########################################
+# SESIONES SSH
+########################################
+ssh_destino_valido() {
+    # Sin opciones ni comandos adicionales: ssh resolverá alias, usuarios e IP.
+    [[ $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:@%+-]*$ || $1 =~ ^:[a-fA-F0-9:.%]+$ ]] &&
+        [[ $1 != *@*@* && $1 != *@ && $1 != -* ]]
+}
+
+# Citar un argumento para el shell remoto POSIX, sin interpretar entradas.
+ssh_citar() {
+    local texto=$1
+    printf "'%s'" "${texto//\'/\'\\\'\'}"
+}
+
+ssh_sesion() {
+    local destino=$1 paquete lanzador comando
+    if ! ssh_destino_valido "$destino"; then
+        ui_error 'Alias, IP o usuario@host inválido.'; return 2
+    fi
+    requerir_comando ssh && requerir_comando tar &&
+        requerir_comando gzip && requerir_comando base64 || return 127
+    [[ -t 0 ]] || { ui_error 'La sesión SSH requiere una terminal interactiva.'; return 2; }
+
+    # Enviar un paquete pequeño de código en el comando SSH deja stdin libre
+    # para el menú y permite autenticarse una sola vez, incluso con contraseña.
+    # No se transfieren los datos del usuario ni se requiere SCP o multiplexación.
+    paquete=$(tar -C "$SCRIPT_DIR/../.." -czf - -- \
+        scrapping/peinar-datos/deduplicar.sh .lib/colores.sh .lib/comunes.sh |
+        base64 -w0) || return 1
+    if (( ${#paquete} > 60000 )); then
+        ui_error 'El paquete supera el tamaño seguro para un comando SSH.'; return 1
+    fi
+    # El comando se ejecuta mediante Bash incluso si el shell remoto es distinto.
+    # Solo se elimina el directorio temporal privado que acaba de crear mktemp.
+    lanzador='set -euo pipefail
+umask_original=$(umask)
+umask 077
+for dep in mktemp rm base64 tar gzip; do
+    command -v "$dep" >/dev/null || { printf "Falta dependencia remota: %s\n" "$dep" >&2; exit 127; }
+done
+temporal=$(mktemp -d /tmp/bash-scripts-deduplicar.XXXXXXXX)
+limpiar() { rm -rf -- "$temporal"; }
+trap limpiar EXIT
+trap "exit 129" HUP
+trap "exit 130" INT
+trap "exit 143" TERM
+printf "%s" "$1" | base64 -d | tar -xzf - -C "$temporal"
+umask "$umask_original"
+bash "$temporal/scrapping/peinar-datos/deduplicar.sh" --sesion-remota'
+    comando="bash -c $(ssh_citar "$lanzador") bash $(ssh_citar "$paquete")"
+
+    printf '\n%bConectando por SSH a %q...%b\n' "$CYAN" "$destino" "$NC"
+    if ! ssh -tt -o RemoteCommand=none -- "$destino" "$comando"; then
+        ui_error 'No se completó la sesión SSH (conexión, autenticación o ejecución).'
+        return 1
+    fi
+    printf '\n%bSesión remota finalizada. Volviendo al equipo local.%b\n' "$GREEN" "$NC"
+}
+
+########################################
 # MENÚ Y CLI
 ########################################
 ui_pedir() {
@@ -367,16 +446,21 @@ ui_elegir() {
 }
 
 ui_menu() {
-    local opcion ruta sensible
+    local opcion ruta sensible local_o_ssh host
     while :; do
         ui_cabecera
         ui_item 1 'Separar por frase literal'
         ui_item 2 'Separar ignorando mayúsculas'
         ui_item 3 'Unir directorios'
         ui_item 4 'Deduplicar por contenido (SHA-256)'
-        ui_item 5 'Cambiar directorio de trabajo'
+        if (( SESION_REMOTA )); then
+            ui_item 5 'Cambiar directorio remoto'
+        else
+            ui_item 5 'Cambiar directorio de trabajo (Local / SSH)'
+        fi
         ui_item 6 'Alternar recorrido recursivo'
-        ui_item '?' 'Ayuda'; ui_item 0 'Salir'
+        ui_item '?' 'Ayuda'
+        if (( SESION_REMOTA )); then ui_item 0 'Salir de SSH y volver al local'; else ui_item 0 'Salir'; fi
         printf '\n    %b[TIP]%b Los duplicados se guardan en %s/\n' "$GREEN" "$NC" "$DUP_DIR"
         printf '    🗿%s⭕ ' "${USER:-usuario}"
         IFS= read -r opcion || return 0
@@ -402,8 +486,17 @@ ui_menu() {
                 ui_pausa ;;
             5)
                 ui_cabecera
-                ui_pedir ruta 'Directorio de trabajo (ruta absoluta o relativa)' || continue
-                if ruta_canonica "$ruta" ruta; then DIRECTORIO=$ruta; else ui_pausa; fi ;;
+                local_o_ssh=1
+                if (( ! SESION_REMOTA )); then
+                    ui_elegir local_o_ssh 'Directorio local' 'Conectar por SSH' || continue
+                fi
+                if (( local_o_ssh )); then
+                    ui_pedir ruta 'Directorio de trabajo (ruta absoluta, relativa o ~/)' || continue
+                    if ruta_canonica "$ruta" ruta; then DIRECTORIO=$ruta; else ui_pausa; fi
+                else
+                    ui_pedir host 'Alias SSH, IP o usuario@host' || continue
+                    ssh_sesion "$host" || { ui_error 'No se completó la sesión SSH.'; ui_pausa; }
+                fi ;;
             6) RECURSIVO=$((1-RECURSIVO)) ;;
             '?') ui_cabecera; ui_ayuda; ui_pausa ;;
             0) return 0 ;;
@@ -459,6 +552,23 @@ main() {
     if [[ ${1:-} == --help || ${1:-} == -h ]]; then ui_ayuda; return 0; fi
     if [[ ${1:-} == --version ]]; then printf '%s\n' "$VERSION"; return 0; fi
     for dep in find sort realpath mktemp rm stat sha256sum cmp mkdir cp mv; do requerir_comando "$dep" || return 127; done
+    case ${1:-} in
+        --ssh)
+            [[ $# == 2 ]] || { ui_error 'Uso: --ssh ALIAS|USUARIO@IP'; return 2; }
+            ssh_sesion "$2"; return $? ;;
+        --sesion-remota)
+            [[ $# == 1 && -t 0 ]] || return 2
+            SESION_REMOTA=1
+            ruta_canonica "." DIRECTORIO || return 1
+            local ruta
+            while :; do
+                ui_cabecera
+                ui_pedir ruta 'Directorio de trabajo remoto (ruta absoluta, relativa o ~/)' || return 0
+                if ruta_canonica "$ruta" ruta; then DIRECTORIO=$ruta; break; fi
+                ui_pausa
+            done
+            ui_menu; return $? ;;
+    esac
     if (( $# )); then cli "$@"; else
         [[ -t 0 ]] || { ui_error 'Usá --help o ejecutá desde una terminal.'; return 2; }
         ruta_canonica "." DIRECTORIO || return 1
