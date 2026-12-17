@@ -4,7 +4,8 @@ set -o errexit
 set -o pipefail
 set -o nounset
 
-VERSION="0.3.0"
+VERSION="0.3.1"
+VOLVER_EQUIPO=42
 DUP_DIR=".DUPLICADOS"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 LIB_DIR="$SCRIPT_DIR/../../.lib"
@@ -14,7 +15,7 @@ source "$LIB_DIR/colores.sh"
 # shellcheck source=.lib/comunes.sh
 source "$LIB_DIR/comunes.sh"
 if [[ ! -t 1 || -n ${NO_COLOR:-} || ${TERM:-dumb} == dumb ]]; then
-    RED= GREEN= CYAN= YELLOW= WHITE= GRAY= NC=
+    RED= GREEN= CYAN= YELLOW= WHITE= NC=
 fi
 
 declare -a ARCHIVOS=() ORIGENES=() DESTINOS=() ACCIONES=() REFERENCIAS=()
@@ -28,12 +29,18 @@ DUP_COMPRIMIDO=-1
 # INTERFAZ
 ########################################
 ui_error() { printf '%bError:%b %s\n' "$RED" "$NC" "$*" >&2; }
-ui_item() { printf '    %b[%s]%b %s\n' "$YELLOW" "$1" "$NC" "$2"; }
-ui_cabecera() {
+ui_item() {
+    local color=${3-$YELLOW}
+    printf '    %b[%s] %s%b\n' "$color" "$1" "$2" "$NC"
+}
+ui_banner() {
     if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then clear || :; fi
     printf '%b🔰  ╭──────────────────────────────────────────────╮\n' "$CYAN"
     printf '    │          %bPEINAR DATOS · DEDUPLICAR%b           │\n' "$NC" "$CYAN"
     printf '    ╰──╥───────────────────────────────────────────╯%b\n' "$NC"
+}
+ui_cabecera() {
+    ui_banner
     if (( SESION_REMOTA )); then
         printf '       ║ %bEquipo SSH:%b %q\n' "$YELLOW" "$NC" "${HOSTNAME:-remoto}"
     else
@@ -90,14 +97,16 @@ Reglas:
     homónimo, incluso si el conjunto de partes parece incompleto.
   • No se sobrescribe: las colisiones en .DUPLICADOS reciben sufijos ---2, ---3...
   • No ejecutar mientras otros procesos están modificando los mismos archivos.
-  • En el menú, opción 5: elegir directorio local o abrir una sesión SSH.
+  • Al iniciar, elegir equipo local o SSH y luego el directorio.
+    En el menú de acciones, opción 5 cambia el directorio del equipo actual.
     Se utiliza la configuración normal de OpenSSH (alias, usuario, clave,
     puerto, agente, ProxyJump o contraseña). Las contraseñas se ingresan
     únicamente en el propio SSH; no se guardan en el script.
   • En remoto se ejecutan los mismos cinco modos sobre los archivos del
     servidor. Solo se transfiere el código temporal, nunca los archivos
     que se analizan. Las dos rutas de una unión pertenecen al mismo equipo.
-  • Menú: 0 salir, * volver, ? ayuda. Salir del menú SSH vuelve al local.
+  • Menú: 0 salir (también desde SSH), * volver, ? ayuda.
+    Desde el menú de acciones, * permite seleccionar otro equipo.
 HELP
 }
 
@@ -230,7 +239,7 @@ plan_hash() {
         tamanos["$archivo"]=$tamano
         cantidades["$tamano"]=$(( ${cantidades["$tamano"]:-0} + 1 ))
     done
-    printf '%bAnalizando SHA-256 de archivos con tamaños repetidos...%b\n' "$GRAY" "$NC"
+    printf '%bAnalizando SHA-256 de archivos con tamaños repetidos...%b\n' "$WHITE" "$NC"
     local LC_ALL=C
     for archivo in "${ARCHIVOS[@]}"; do
         tamano=${tamanos["$archivo"]}
@@ -536,10 +545,10 @@ ejecutar_modo() {
             ui_error "Para ejecutar sin terminal, usá --yes o --dry-run."; return 2
         fi
         while :; do
-            ui_item 1 'Ejecutar plan'
-            ui_item '*' 'Volver / cancelar'
-            ui_item 0 'Salir'
-            ui_item '?' 'Ayuda'
+            ui_item 1 'Ejecutar plan' "$GREEN"
+            ui_item '*' 'Volver / cancelar' "$CYAN"
+            ui_item 0 'Salir' "$RED"
+            ui_item '?' 'Ayuda' "$WHITE"
             printf '    Opción: '
             IFS= read -r respuesta || return 0
             case $respuesta in
@@ -570,7 +579,7 @@ ssh_citar() {
 }
 
 ssh_sesion() {
-    local destino=$1 paquete lanzador comando
+    local destino=$1 paquete lanzador comando estado
     if ! ssh_destino_valido "$destino"; then
         ui_error 'Alias, IP o usuario@host inválido.'; return 2
     fi
@@ -607,11 +616,15 @@ bash "$temporal/scrapping/peinar-datos/deduplicar.sh" --sesion-remota'
     comando="bash -c $(ssh_citar "$lanzador") bash $(ssh_citar "$paquete")"
 
     printf '\n%bConectando por SSH a %q...%b\n' "$CYAN" "$destino" "$NC"
-    if ! ssh -tt -o RemoteCommand=none -- "$destino" "$comando"; then
+    if ssh -tt -o RemoteCommand=none -- "$destino" "$comando"; then
+        printf '\n%bSesión SSH finalizada.%b\n' "$GREEN" "$NC"
+        return 0
+    else
+        estado=$?
+        if (( estado == VOLVER_EQUIPO )); then return "$VOLVER_EQUIPO"; fi
         ui_error 'No se completó la sesión SSH (conexión, autenticación o ejecución).'
         return 1
     fi
-    printf '\n%bSesión remota finalizada. Volviendo al equipo local.%b\n' "$GREEN" "$NC"
 }
 
 ########################################
@@ -619,27 +632,30 @@ bash "$temporal/scrapping/peinar-datos/deduplicar.sh" --sesion-remota'
 ########################################
 ui_pedir() {
     local -n valor=$1
-    local mensaje=$2 entrada
+    local mensaje=$2 entrada predeterminado=${3:-}
     while :; do
-        printf '\n    %s (0=salir, *=volver, ?=ayuda): ' "$mensaje"
+        printf '\n    %s' "$mensaje"
+        if [[ -n $predeterminado ]]; then printf ' [ENTER: %q]' "$predeterminado"; fi
+        printf ' (0=salir, *=volver, ?=ayuda): '
         IFS= read -r entrada || return 1
         case $entrada in
             0) exit 0 ;;
             '*') return 1 ;;
             '?') ui_ayuda ;;
-            *) if [[ -n $entrada ]]; then valor=$entrada; return 0; fi
-               ui_error 'Ingresá un valor.' ;;
+            '') if [[ -n $predeterminado ]]; then valor=$predeterminado; return 0; fi
+                ui_error 'Ingresá un valor.' ;;
+            *) valor=$entrada; return 0 ;;
         esac
     done
 }
 
 ui_elegir() {
     local -n valor=$1
-    local primero=$2 segundo=$3 entrada
+    local primero=$2 segundo=$3 entrada color_primero=${4-$GREEN} color_segundo=${5-$YELLOW}
     while :; do
-        ui_item 1 "$primero (predeterminado)"
-        ui_item 2 "$segundo"
-        ui_item '*' 'Volver'; ui_item 0 'Salir'; ui_item '?' 'Ayuda'
+        ui_item 1 "$primero (predeterminado)" "$color_primero"
+        ui_item 2 "$segundo" "$color_segundo"
+        ui_item '*' 'Volver' "$CYAN"; ui_item 0 'Salir' "$RED"; ui_item '?' 'Ayuda' "$WHITE"
         printf '    Opción [1]: '
         IFS= read -r entrada || return 1
         case $entrada in
@@ -653,23 +669,67 @@ ui_elegir() {
     done
 }
 
-ui_menu() {
-    local opcion ruta sensible local_o_ssh host
+ui_directorio() {
+    local ruta resuelta etiqueta='Directorio de trabajo'
+    (( ! SESION_REMOTA )) || etiqueta='Directorio de trabajo remoto'
     while :; do
         ui_cabecera
-        ui_item 1 'Separar por frase literal'
-        ui_item 2 'Separar ignorando mayúsculas'
-        ui_item 3 'Unir directorios'
-        ui_item 4 'Deduplicar por contenido (SHA-256)'
+        ui_pedir ruta "$etiqueta (ruta absoluta, relativa o ~/)" "$DIRECTORIO" || return 1
+        if ruta_canonica "$ruta" resuelta; then DIRECTORIO=$resuelta; return 0; fi
+        ui_pausa
+    done
+}
+
+ui_inicio() {
+    local opcion host estado
+    while :; do
+        ui_banner
+        printf '       ║ %bSeleccioná el equipo de trabajo%b  v%s\n' "$WHITE" "$NC" "$VERSION"
+        printf '%b       ╙───────────────────────────────────────────╾%b\n' "$CYAN" "$NC"
+        ui_item 1 'Equipo local (predeterminado)' "$GREEN"
+        ui_item 2 'Conectar por SSH' "$CYAN"
+        ui_item '?' 'Ayuda' "$WHITE"
+        ui_item 0 'Salir' "$RED"
+        printf '\n    Opción [1]: '
+        IFS= read -r opcion || return 0
+        case $opcion in
+            ''|1)
+                SESION_REMOTA=0
+                DIRECTORIO=$(pwd -P) || return 1
+                ui_directorio || continue
+                if ui_menu; then return 0; else estado=$?; fi
+                (( estado == VOLVER_EQUIPO )) || return "$estado" ;;
+            2)
+                ui_pedir host 'Alias SSH, IP o usuario@host' || continue
+                if ssh_sesion "$host"; then return 0; else estado=$?; fi
+                if (( estado != VOLVER_EQUIPO )); then ui_pausa; fi ;;
+            '?') ui_banner; ui_ayuda; ui_pausa ;;
+            0) return 0 ;;
+            *) ui_error 'Opción inválida.'; ui_pausa ;;
+        esac
+    done
+}
+
+ui_menu() {
+    local opcion sensible
+    while :; do
+        ui_cabecera
+        # Mantener los números conocidos y agrupar por finalidad.
+        ui_item 1 'Separar por frase literal' "$GREEN"
+        ui_item 2 'Separar ignorando mayúsculas' "$GREEN"
+        ui_item 3 'Unir directorios' "$CYAN"
+        ui_item 4 'Deduplicar por contenido (SHA-256)' "$YELLOW"
+        ui_item 7 'Separar comprimidos y carpetas extraídas' "$YELLOW"
+        printf '%b    ────────────────────────────────────────────%b\n' "$CYAN" "$NC"
         if (( SESION_REMOTA )); then
-            ui_item 5 'Cambiar directorio remoto'
+            ui_item 5 'Cambiar directorio remoto' "$WHITE"
         else
-            ui_item 5 'Cambiar directorio de trabajo (Local / SSH)'
+            ui_item 5 'Cambiar directorio de trabajo' "$WHITE"
         fi
-        ui_item 6 'Alternar recorrido recursivo'
-        ui_item 7 'Separar comprimidos y carpetas extraídas'
-        ui_item '?' 'Ayuda'
-        if (( SESION_REMOTA )); then ui_item 0 'Salir de SSH y volver al local'; else ui_item 0 'Salir'; fi
+        ui_item 6 'Alternar recorrido recursivo' "$WHITE"
+        ui_item '*' 'Cambiar equipo' "$CYAN"
+        ui_item '?' 'Ayuda' "$WHITE"
+        ui_item 0 'Salir' "$RED"
         printf '\n    %b[TIP]%b Los duplicados se guardan en %s/\n' "$GREEN" "$NC" "$DUP_DIR"
         printf '    🗿%s⭕ ' "${USER:-usuario}"
         IFS= read -r opcion || return 0
@@ -693,19 +753,7 @@ ui_menu() {
                 ui_cabecera; MODO=hash
                 ejecutar_modo || ui_error 'Operación incompleta.'
                 ui_pausa ;;
-            5)
-                ui_cabecera
-                local_o_ssh=1
-                if (( ! SESION_REMOTA )); then
-                    ui_elegir local_o_ssh 'Directorio local' 'Conectar por SSH' || continue
-                fi
-                if (( local_o_ssh )); then
-                    ui_pedir ruta 'Directorio de trabajo (ruta absoluta, relativa o ~/)' || continue
-                    if ruta_canonica "$ruta" ruta; then DIRECTORIO=$ruta; else ui_pausa; fi
-                else
-                    ui_pedir host 'Alias SSH, IP o usuario@host' || continue
-                    ssh_sesion "$host" || { ui_error 'No se completó la sesión SSH.'; ui_pausa; }
-                fi ;;
+            5) ui_directorio || : ;;
             6) RECURSIVO=$((1-RECURSIVO)) ;;
             7)
                 ui_cabecera; MODO=comprimidos
@@ -714,6 +762,7 @@ ui_menu() {
                 ejecutar_modo || ui_error 'Operación incompleta.'
                 ui_pausa ;;
             '?') ui_cabecera; ui_ayuda; ui_pausa ;;
+            '*') return "$VOLVER_EQUIPO" ;;
             0) return 0 ;;
             *) ui_error 'Opción inválida.'; ui_pausa ;;
         esac
@@ -774,31 +823,26 @@ cli() {
 }
 
 main() {
-    local dep
+    local dep estado
     if [[ ${1:-} == --help || ${1:-} == -h ]]; then ui_ayuda; return 0; fi
     if [[ ${1:-} == --version ]]; then printf '%s\n' "$VERSION"; return 0; fi
     for dep in find sort realpath mktemp rm stat sha256sum cmp mkdir cp mv; do requerir_comando "$dep" || return 127; done
     case ${1:-} in
         --ssh)
             [[ $# == 2 ]] || { ui_error 'Uso: --ssh ALIAS|USUARIO@IP'; return 2; }
-            ssh_sesion "$2"; return $? ;;
+            if ssh_sesion "$2"; then return 0; else estado=$?; fi
+            if (( estado == VOLVER_EQUIPO )); then ui_inicio; else return "$estado"; fi
+            return $? ;;
         --sesion-remota)
             [[ $# == 1 && -t 0 ]] || return 2
             SESION_REMOTA=1
-            ruta_canonica "." DIRECTORIO || return 1
-            local ruta
-            while :; do
-                ui_cabecera
-                ui_pedir ruta 'Directorio de trabajo remoto (ruta absoluta, relativa o ~/)' || return 0
-                if ruta_canonica "$ruta" ruta; then DIRECTORIO=$ruta; break; fi
-                ui_pausa
-            done
+            DIRECTORIO=$(pwd -P) || return 1
+            ui_directorio || return "$VOLVER_EQUIPO"
             ui_menu; return $? ;;
     esac
     if (( $# )); then cli "$@"; else
         [[ -t 0 ]] || { ui_error 'Usá --help o ejecutá desde una terminal.'; return 2; }
-        ruta_canonica "." DIRECTORIO || return 1
-        ui_menu
+        ui_inicio
     fi
 }
 

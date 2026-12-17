@@ -53,17 +53,20 @@ comprobar_limpieza() {
 printf igual > "$TMP/remote/datos con espacios/A.zip"
 printf igual > "$TMP/remote/datos con espacios/B.zip"
 printf local > "$TMP/local/archivo"
-# Seleccionar directorio local, abrir SSH, deduplicar y regresar a ese directorio.
-printf -v entrada '5\n1\n%s\n5\n2\nmi-alias\n~/datos con espacios\n4\n1\n\n0\n0\n' "$TMP/local"
+# Seleccionar equipo local, volver con * y elegir SSH. 0 cierra el programa.
+printf -v entrada '1\n%s\n*\n2\nmi-alias\n~/datos con espacios\n4\n1\n\n0\n' "$TMP/local"
 ejecutar_pty "$entrada"
 grep -q 'Equipo SSH: servidor-prueba' "$TMP/salida"
-grep -q 'Volviendo al equipo local' "$TMP/salida"
+grep -q 'Sesión SSH finalizada' "$TMP/salida"
 grep -q "Directorio: $TMP/local" "$TMP/salida"
+[[ $(grep -c 'Seleccioná el equipo de trabajo' "$TMP/salida") == 2 ]]
+[[ $(grep -c 'Equipo: Local' "$TMP/salida") == 2 ]]
+if grep -q 'Salir de SSH y volver al local' "$TMP/salida"; then exit 1; fi
 [[ -f "$TMP/local/archivo" && -f "$TMP/remote/datos con espacios/.DUPLICADOS/A.zip---B.zip" ]]
 [[ ! -e "$TMP/remote/datos con espacios/B.zip" ]]
 [[ $(cat "$TMP/conexiones") == mi-alias ]]
 comprobar_limpieza
-printf 'OK SSH por alias, hash remoto, retorno local y limpieza\n'
+printf 'OK SSH por alias, hash remoto, salida completa y limpieza\n'
 
 # Abrir directamente por usuario@IP, unir directorios y conservar originales.
 printf original > "$TMP/remote/destino/A.zip"
@@ -90,11 +93,18 @@ if "$SCRIPT" --ssh mi-alias </dev/null > "$TMP/salida" 2>&1; then exit 1; fi
 [[ $(wc -l < "$TMP/conexiones") == "$antes" ]]
 printf 'OK validación de destino y terminal\n'
 
-# Error de conexión: el menú local continúa operativo.
-ejecutar_pty $'5\n2\nfallo\n\n0\n'
+# Error de conexión: el selector de equipo continúa operativo.
+ejecutar_pty $'2\nfallo\n\n0\n'
 grep -q 'No se completó la sesión SSH' "$TMP/salida"
-grep -q 'Equipo: Local' "$TMP/salida"
+[[ $(grep -c 'Seleccioná el equipo de trabajo' "$TMP/salida") == 2 ]]
 printf 'OK recuperación tras error de conexión\n'
+
+# * en el menú SSH vuelve al selector; 0 desde local termina.
+ejecutar_pty $'2\nmi-alias\n.\n*\n1\n\n0\n'
+[[ $(grep -c 'Seleccioná el equipo de trabajo' "$TMP/salida") == 2 ]]
+grep -q 'Equipo: Local' "$TMP/salida"
+comprobar_limpieza
+printf 'OK cambiar equipo desde SSH con *\n'
 
 
 # La nueva operación usa exactamente el mismo menú en el equipo remoto.
