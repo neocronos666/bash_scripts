@@ -4,7 +4,7 @@ set -o errexit
 set -o pipefail
 set -o nounset
 
-VERSION="0.5.0"
+VERSION="0.6.0"
 VOLVER_EQUIPO=42
 DUP_DIR=".DUPLICADOS"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -65,6 +65,7 @@ Uso:
   deduplicar.sh --ignorar-mayusculas FRASE [DIRECTORIO] [--copiar|--mover]
   deduplicar.sh --unir ORIGEN DESTINO [-i] [--por-hash|--por-nombre-o-hash]
   deduplicar.sh --hash [DIRECTORIO]
+  deduplicar.sh --extraer-duplicados ORIGEN DESTINO [-r]
   deduplicar.sh --comprimidos [DIRECTORIO] --mover-comprimido|--mover-carpeta
   deduplicar.sh --comprimidos [DIRECTORIO] --archivos --mover-comprimido
   deduplicar.sh --comprimidos [DIRECTORIO] --mover-archivos
@@ -120,6 +121,11 @@ Reglas:
     ni detectar el último volumen por nombre. No abre ni extrae archivos.
     En modo recursivo no se entra en ninguna carpeta que tenga comprimido
     homónimo, incluso si el conjunto de partes parece incompleto.
+  • Extraer duplicados: mueve carpetas .DUPLICADOS y .DUPLICADO completas
+    a un directorio existente, sin reproducir la jerarquía de origen.
+    Usa dup-madre, luego dup-madre-abuela y sufijos ---2, ---3... si colisiona.
+    Sin -r solo busca en el primer nivel. No entra en las cuarentenas ni
+    en el destino si está dentro del origen. Conserva su contenido intacto.
   • No se sobrescribe: las colisiones en .DUPLICADOS reciben sufijos ---2, ---3...
   • No ejecutar mientras otros procesos están modificando los mismos archivos.
   • Al iniciar, elegir equipo local o SSH y luego el directorio.
@@ -127,7 +133,7 @@ Reglas:
     Se utiliza la configuración normal de OpenSSH (alias, usuario, clave,
     puerto, agente, ProxyJump o contraseña). Las contraseñas se ingresan
     únicamente en el propio SSH; no se guardan en el script.
-  • En remoto se ejecutan los mismos cinco modos sobre los archivos del
+  • En remoto se ejecutan los mismos modos sobre los archivos del
     servidor. Solo se transfiere el código temporal, nunca los archivos
     que se analizan. Las dos rutas de una unión pertenecen al mismo equipo.
   • Menú: 0 salir (también desde SSH), * volver, ? ayuda.
@@ -412,6 +418,46 @@ unir_prevalidar() {
     done
 }
 
+# Extraer las cuarentenas como unidades completas: no recorrer su contenido.
+plan_extraer_duplicados() {
+    local temporal carpeta madre abuela nombre base objetivo contador
+    local -a profundidad=() excluir_destino=() carpetas=()
+    if [[ $ORIGEN == */.DUPLICADO || $ORIGEN == */.DUPLICADO/* ||
+          $DESTINO == */.DUPLICADO || $DESTINO == */.DUPLICADO/* ]]; then
+        ui_error 'El origen y destino no pueden estar dentro de una cuarentena.'; return 1
+    fi
+    (( RECURSIVO )) || profundidad=(-maxdepth 1)
+    if [[ $DESTINO == "$ORIGEN/"* ]]; then
+        # -samefile no interpreta metacaracteres en rutas como -path.
+        excluir_destino=(-samefile "$DESTINO" -prune -o)
+    fi
+    temporal=$(crear_temporal deduplicar) || return 1
+    if ! find "$ORIGEN" "${profundidad[@]}" "${excluir_destino[@]}" \
+        -type d \( -name "$DUP_DIR" -o -name .DUPLICADO \) -print0 -prune |
+        LC_ALL=C sort -z > "$temporal"; then
+        rm -f -- "$temporal"
+        ui_error 'Búsqueda incompleta; no se moverán carpetas.'; return 1
+    fi
+    mapfile -d '' -t carpetas < "$temporal"
+    rm -f -- "$temporal"
+    for carpeta in "${carpetas[@]}"; do
+        madre=${carpeta%/*}; abuela=${madre%/*}
+        nombre="dup-${madre##*/}"
+        objetivo="$DESTINO/$nombre"
+        if existe "$objetivo" || [[ ${RESERVADOS["$objetivo"]+x} ]]; then
+            if [[ -n ${abuela##*/} ]]; then
+                objetivo="$DESTINO/$nombre-${abuela##*/}"
+            fi
+            base=$objetivo; contador=2
+            while existe "$objetivo" || [[ ${RESERVADOS["$objetivo"]+x} ]]; do
+                objetivo="$base---$contador"
+                ((contador+=1))
+            done
+        fi
+        plan_agregar "$carpeta" "$objetivo" mover-carpeta || return 1
+    done
+}
+
 plan_hash() {
     local archivo tamano digest clave original nombre
     local -A cantidades=() tamanos=() hashes=() originales=()
@@ -655,6 +701,7 @@ plan_mostrar() {
     local nuevos=0 duplicados=0 conflictos=0 renombrados=0
     local etiqueta='archivo(s)'
     [[ $MODO != comprimidos ]] || etiqueta='elemento(s)'
+    [[ $MODO != extraer-duplicados ]] || etiqueta='carpeta(s)'
     printf '\n%bPlan: %d %s%b\n' "$CYAN" "${#ORIGENES[@]}" "$etiqueta" "$NC"
     for i in "${!ORIGENES[@]}"; do
         printf '  [%s] %q → %q\n' "${ACCIONES[i]}" "${ORIGENES[i]}" "${DESTINOS[i]}"
@@ -727,7 +774,7 @@ plan_ejecutar() {
     local total=${#ORIGENES[@]} raiz
     local detener_ante_fallo=0
     raiz=$DESTINO
-    [[ $MODO != unir ]] || raiz=$ORIGEN
+    [[ $MODO != unir && $MODO != extraer-duplicados ]] || raiz=$ORIGEN
     if [[ $MODO == unir && $UNION_CRITERIO != nombre ]]; then
         detener_ante_fallo=1
         unir_prevalidar || return 1
@@ -740,7 +787,7 @@ plan_ejecutar() {
         done
     fi
     # Prevalidar el plan completo antes de mover partes o carpetas.
-    if [[ $MODO == comprimidos ]]; then
+    if [[ $MODO == comprimidos || $MODO == extraer-duplicados ]]; then
         detener_ante_fallo=1
         for referencia in "${!PRESERVADOS_COMPRIMIDOS[@]}"; do
             if ! ruta_segura "$raiz" "$referencia" || [[ -L $referencia ]] ||
@@ -803,18 +850,19 @@ plan_ejecutar() {
 ejecutar_modo() {
     local respuesta
     plan_reiniciar
-    if [[ $MODO == unir ]]; then
+    if [[ $MODO == unir || $MODO == extraer-duplicados ]]; then
         ruta_canonica "$ORIGEN" ORIGEN && ruta_canonica "$DESTINO" DESTINO || return 1
     else
         ruta_canonica "$DIRECTORIO" DESTINO || return 1
     fi
     # Evitar escribir en una cuarentena preexistente que sea enlace o archivo.
-    ruta_segura "$DESTINO" "$DESTINO/$DUP_DIR/prueba" || return 1
+    [[ $MODO == extraer-duplicados ]] || ruta_segura "$DESTINO" "$DESTINO/$DUP_DIR/prueba" || return 1
     case $MODO in
         frase) plan_frase || return 1 ;;
         unir) plan_unir || return 1 ;;
         hash) plan_hash || return 1 ;;
         comprimidos) plan_comprimidos || return 1 ;;
+        extraer-duplicados) plan_extraer_duplicados || return 1 ;;
         *) return 2 ;;
     esac
     plan_mostrar
@@ -1030,6 +1078,7 @@ ui_menu() {
         ui_item 3 'Unir directorios' "$CYAN"
         ui_item 4 'Deduplicar por contenido (SHA-256)' "$YELLOW"
         ui_item 7 'Separar extraídos de comprimidos' "$YELLOW"
+        ui_item 8 'Extraer duplicados' "$CYAN"
         printf '%b    ────────────────────────────────────────────%b\n' "$CYAN" "$NC"
         if (( SESION_REMOTA )); then
             ui_item 5 'Cambiar directorio remoto' "$WHITE"
@@ -1060,6 +1109,11 @@ ui_menu() {
                 ui_pausa ;;
             4)
                 ui_cabecera; MODO=hash
+                ejecutar_modo || ui_error 'Operación incompleta.'
+                ui_pausa ;;
+            8)
+                ui_cabecera; MODO=extraer-duplicados; ORIGEN=$DIRECTORIO
+                ui_pedir DESTINO 'Directorio destino de las carpetas de duplicados (existente)' || continue
                 ejecutar_modo || ui_error 'Operación incompleta.'
                 ui_pausa ;;
             5) ui_directorio || : ;;
@@ -1098,7 +1152,7 @@ cli() {
                 [[ -z $MODO && $# -gt 0 ]] || { ui_error 'Falta frase o hay más de un modo.'; return 2; }
                 MODO=frase; FRASE=$1; shift
                 [[ $opcion == --literal ]] || INSENSIBLE=1 ;;
-            --unir|--hash|--comprimidos)
+            --unir|--hash|--comprimidos|--extraer-duplicados)
                 [[ -z $MODO ]] || { ui_error 'Seleccioná un único modo.'; return 2; }
                 MODO=${opcion#--} ;;
             -r|--recursivo) RECURSIVO=1 ;;
@@ -1148,6 +1202,10 @@ cli() {
             DIRECTORIO=${args[0]:-.}
             [[ $MODO == frase || ( $accion_definida == 0 && $INSENSIBLE == 0 ) ]] ||
                 { ui_error 'El hash no admite opciones de frase ni -i.'; return 2; } ;;
+        extraer-duplicados)
+            (( ${#args[@]} == 2 && ! accion_definida && ! INSENSIBLE )) ||
+                { ui_error 'Uso: --extraer-duplicados ORIGEN DESTINO [-r]'; return 2; }
+            ORIGEN=${args[0]}; DESTINO=${args[1]} ;;
         unir)
             (( ${#args[@]} == 2 && ! accion_definida )) ||
                 { ui_error 'Uso: --unir ORIGEN DESTINO [-i] [--por-hash|--por-nombre-o-hash]'; return 2; }

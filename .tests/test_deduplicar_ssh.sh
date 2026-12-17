@@ -141,3 +141,12 @@ grep -q 'Completados: 2' "$TMP/salida"
 [[ ! -e "$TMP/remote/unionhash/o/A.zip" && ! -e "$TMP/remote/unionhash/o/Nuevo.zip" ]]
 comprobar_limpieza
 printf 'OK unión remota por hash preservando destino\n'
+
+# Extraer la cuarentena del equipo remoto sin enviar su contenido al local.
+mkdir -p "$TMP/remote/extraccion/PSX/.DUPLICADOS/grupo" "$TMP/remote/reunidos"
+printf parte > "$TMP/remote/extraccion/PSX/.DUPLICADOS/grupo/juego.7z.001"
+ejecutar_pty $'~/extraccion\n6\n8\n~/reunidos\n1\n\n0\n' --ssh mi-alias
+grep -q 'Completados: 1' "$TMP/salida"
+[[ -f "$TMP/remote/reunidos/dup-PSX/grupo/juego.7z.001" && ! -e "$TMP/remote/extraccion/PSX/.DUPLICADOS" ]]
+comprobar_limpieza
+printf 'OK extracción remota de cuarentenas completas\n'
