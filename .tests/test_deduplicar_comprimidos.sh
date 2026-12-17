@@ -94,7 +94,7 @@ if command -v script >/dev/null; then
     d="$TMP/menu"; mkdir -p "$d/Juego"
     touch "$d/Juego.zip"
     printf -v comando '%q ' "$SCRIPT"
-    printf '1\n\n7\n2\n*\n\n0\n' | (cd "$d"; TERM=dumb script -qec "$comando" /dev/null) > "$TMP/salida"
+    printf '1\n\n7\n1\n2\n*\n\n0\n' | (cd "$d"; TERM=dumb script -qec "$comando" /dev/null) > "$TMP/salida"
     grep -q 'Operación cancelada' "$TMP/salida"
     [[ -d "$d/Juego" && -f "$d/Juego.zip" && ! -e "$d/.DUPLICADOS" ]]
     ok menu_cancelacion_y_confirmacion

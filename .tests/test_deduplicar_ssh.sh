@@ -110,10 +110,21 @@ printf 'OK cambiar equipo desde SSH con *\n'
 # La nueva operación usa exactamente el mismo menú en el equipo remoto.
 mkdir -p "$TMP/remote/emulacion/Juego/Hijo"
 touch "$TMP/remote/emulacion/Juego.7z.001" "$TMP/remote/emulacion/Juego.7z.002" "$TMP/remote/emulacion/Juego/Hijo.zip"
-ejecutar_pty $'~/emulacion\n6\n7\n1\n1\n\n0\n' --ssh mi-alias
+ejecutar_pty $'~/emulacion\n6\n7\n1\n1\n1\n\n0\n' --ssh mi-alias
 grep -q 'Completados: 2' "$TMP/salida"
 [[ -f "$TMP/remote/emulacion/.DUPLICADOS/Juego---partes/Juego.7z.001" ]]
 [[ -f "$TMP/remote/emulacion/.DUPLICADOS/Juego---partes/Juego.7z.002" ]]
 [[ -f "$TMP/remote/emulacion/Juego/Hijo.zip" && -d "$TMP/remote/emulacion/Juego/Hijo" ]]
 comprobar_limpieza
 printf 'OK comprimidos remotos, partes y poda recursiva\n'
+
+# En remoto, mover archivos sueltos relacionados sin alterar los nombres.
+mkdir -p "$TMP/remote/extraidos"
+touch "$TMP/remote/extraidos/Juego.zip" "$TMP/remote/extraidos/Juego.cue" "$TMP/remote/extraidos/Juego.bin"
+ejecutar_pty $'~/extraidos\n7\n2\n2\n1\n\n0\n' --ssh mi-alias
+grep -q 'Completados: 2' "$TMP/salida"
+[[ -f "$TMP/remote/extraidos/Juego.zip" ]]
+[[ -f "$TMP/remote/extraidos/.DUPLICADOS/Juego---extraidos/Juego.cue" ]]
+[[ -f "$TMP/remote/extraidos/.DUPLICADOS/Juego---extraidos/Juego.bin" ]]
+comprobar_limpieza
+printf 'OK archivos extraídos remotos, CUE y BIN en conjunto\n'
