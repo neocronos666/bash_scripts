@@ -1,0 +1,469 @@
+#!/usr/bin/env bash
+# bash_scripts · scrapping/peinar-datos/deduplicar.sh
+set -o errexit
+set -o pipefail
+set -o nounset
+
+VERSION="0.1.0"
+DUP_DIR=".DUPLICADOS"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+LIB_DIR="$SCRIPT_DIR/../../.lib"
+
+# shellcheck source=.lib/colores.sh
+source "$LIB_DIR/colores.sh"
+# shellcheck source=.lib/comunes.sh
+source "$LIB_DIR/comunes.sh"
+if [[ ! -t 1 || -n ${NO_COLOR:-} || ${TERM:-dumb} == dumb ]]; then
+    RED= GREEN= CYAN= YELLOW= WHITE= GRAY= NC=
+fi
+
+declare -a ARCHIVOS=() ORIGENES=() DESTINOS=() ACCIONES=() REFERENCIAS=()
+declare -A RESERVADOS=()
+MODO="" FRASE="" DIRECTORIO="." ORIGEN="" DESTINO=""
+RECURSIVO=0 INSENSIBLE=0 COPIAR=1 SIMULAR=0 CONFIRMADO=0
+
+########################################
+# INTERFAZ
+########################################
+ui_error() { printf '%bError:%b %s\n' "$RED" "$NC" "$*" >&2; }
+ui_item() { printf '    %b[%s]%b %s\n' "$YELLOW" "$1" "$NC" "$2"; }
+ui_cabecera() {
+    if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then clear || :; fi
+    printf '%b🔰  ╭──────────────────────────────────────────────╮\n' "$CYAN"
+    printf '    │          %bPEINAR DATOS · DEDUPLICAR%b           │\n' "$NC" "$CYAN"
+    printf '    ╰──╥───────────────────────────────────────────╯%b\n' "$NC"
+    printf '       ║ %bDirectorio:%b %q\n' "$GREEN" "$NC" "$DIRECTORIO"
+    printf '       ║ %bRecursivo:%b %s    v%s\n' "$GREEN" "$NC" "$([[ $RECURSIVO == 1 ]] && printf Sí || printf No)" "$VERSION"
+    printf '%b       ╙───────────────────────────────────────────╾%b\n' "$CYAN" "$NC"
+}
+ui_pausa() { printf '\n    %b[ENTER]%b Continuar ' "$YELLOW" "$NC"; IFS= read -r _ || :; }
+ui_ayuda() {
+    cat <<'HELP'
+deduplicar.sh — separar y organizar archivos por nombre o contenido.
+
+Uso:
+  deduplicar.sh                                 Menú interactivo
+  deduplicar.sh --literal FRASE [DIRECTORIO] [--copiar|--mover]
+  deduplicar.sh --ignorar-mayusculas FRASE [DIRECTORIO] [--copiar|--mover]
+  deduplicar.sh --unir ORIGEN DESTINO [-i]
+  deduplicar.sh --hash [DIRECTORIO]
+  deduplicar.sh --help
+
+Opciones:
+  -r, --recursivo       Incluir subdirectorios (por defecto, solo el nivel actual).
+  -i                   Ignorar mayúsculas en la unión.
+  --copiar             Copiar coincidencias por frase (predeterminado).
+  --mover              Mover coincidencias por frase.
+  --dry-run            Mostrar el plan sin modificar archivos.
+  -y, --yes            Ejecutar sin pedir confirmación.
+  --                   Terminar las opciones (para rutas que comienzan con -).
+
+Reglas:
+  • .DUPLICADOS se crea dentro del directorio de trabajo o del destino.
+  • Se excluyen todos los directorios .DUPLICADOS y los enlaces simbólicos.
+  • La frase se busca literalmente en el nombre completo, incluida la extensión.
+  • La unión compara nombres completos, aun en subdirectorios con -r.
+    Los archivos nuevos conservan su ruta relativa; los duplicados se concentran
+    en .DUPLICADOS. No se eliminan directorios de origen ni enlaces.
+  • El hash conserva el primer nombre en orden alfabético byte a byte (C);
+    si coinciden los nombres, conserva la primera ruta. Usa tamaño y SHA-256,
+    verificando el contenido con cmp antes de mover.
+  • No se sobrescribe: las colisiones en .DUPLICADOS reciben sufijos ---2, ---3...
+  • No ejecutar mientras otros procesos están modificando los mismos archivos.
+  • Menú: 0 salir, * volver, ? ayuda.
+HELP
+}
+
+########################################
+# INVENTARIO Y PLANIFICACIÓN
+########################################
+ruta_canonica() {
+    # NUL evita perder saltos de línea al final de rutas válidas.
+    local -n salida=$2
+    [[ -d $1 ]] || { ui_error "No existe el directorio: $1"; return 1; }
+    IFS= read -r -d '' salida < <(realpath -ez -- "$1") ||
+        { ui_error "No se pudo resolver el directorio: $1"; return 1; }
+    if [[ $salida == / || $salida == */"$DUP_DIR" || $salida == */"$DUP_DIR"/* ]]; then
+        ui_error "No se admite trabajar en / ni dentro de $DUP_DIR."
+        return 1
+    fi
+}
+
+inventario() {
+    local raiz=$1 temporal
+    local -a profundidad=()
+    (( RECURSIVO )) || profundidad=(-maxdepth 1)
+    temporal=$(crear_temporal deduplicar) || return 1
+    if ! find "$raiz" "${profundidad[@]}" \
+        \( -type d -name "$DUP_DIR" -prune \) -o -type f -print0 |
+        LC_ALL=C sort -z > "$temporal"; then
+        rm -f -- "$temporal"
+        ui_error "Inventario incompleto; no se ejecutarán movimientos."
+        return 1
+    fi
+    mapfile -d '' -t ARCHIVOS < "$temporal"
+    rm -f -- "$temporal"
+}
+
+existe() { [[ -e $1 || -L $1 ]]; }
+
+# Verificar cada componente antes de crear directorios o escribir.
+ruta_segura() {
+    local raiz=$1 ruta=$2 padre
+    [[ $ruta == "$raiz/"* ]] || return 1
+    padre=${ruta%/*}
+    while [[ $padre != "$raiz" ]]; do
+        if [[ -L $padre || ( -e $padre && ! -d $padre ) ]]; then
+            ui_error "Ruta bloqueada por enlace o archivo: $padre"; return 1
+        fi
+        padre=${padre%/*}
+    done
+    [[ -d $raiz && ! -L $raiz ]]
+}
+
+plan_reiniciar() {
+    ORIGENES=() DESTINOS=() ACCIONES=() REFERENCIAS=() RESERVADOS=()
+}
+
+plan_agregar() {
+    local archivo=$1 objetivo=$2 accion=$3 referencia=${4:-}
+    local base=$objetivo contador=2
+    # Solo los destinos de duplicados pueden adoptar un nombre alternativo.
+    if [[ $objetivo == "$DESTINO/$DUP_DIR/"* ]]; then
+        while existe "$objetivo" || [[ ${RESERVADOS["$objetivo"]+x} ]]; do
+            objetivo="$base---$contador"
+            ((contador+=1))
+        done
+    elif existe "$objetivo" || [[ ${RESERVADOS["$objetivo"]+x} ]]; then
+        ui_error "El destino ya existe: $objetivo"; return 1
+    fi
+    ruta_segura "$DESTINO" "$objetivo" || return 1
+    # Los nombres combinados pueden superar el límite del sistema de archivos.
+    local LC_ALL=C
+    local nombre=${objetivo##*/}
+    if (( ${#nombre} > 255 )); then
+        ui_error "Nombre de destino demasiado largo (más de 255 bytes): $nombre"; return 1
+    fi
+    RESERVADOS["$objetivo"]=1
+    ORIGENES+=("$archivo") DESTINOS+=("$objetivo") ACCIONES+=("$accion") REFERENCIAS+=("$referencia")
+}
+
+plan_frase() {
+    local archivo nombre patron=$FRASE accion=mover
+    [[ -n $FRASE ]] || { ui_error "La frase no puede estar vacía."; return 1; }
+    (( COPIAR )) && accion=copiar
+    (( INSENSIBLE )) && patron=${patron,,}
+    inventario "$DESTINO" || return 1
+    for archivo in "${ARCHIVOS[@]}"; do
+        nombre=${archivo##*/}
+        (( INSENSIBLE )) && nombre=${nombre,,}
+        if [[ $nombre == *"$patron"* ]]; then
+            plan_agregar "$archivo" "$DESTINO/$DUP_DIR/${archivo##*/}" "$accion" || return 1
+        fi
+    done
+}
+
+plan_unir() {
+    local archivo nombre clave objetivo
+    local -A nombres=()
+    if [[ $ORIGEN == "$DESTINO" || $ORIGEN == "$DESTINO/"* || $DESTINO == "$ORIGEN/"* ]]; then
+        ui_error "Origen y destino deben ser directorios separados, no anidados."; return 1
+    fi
+    inventario "$DESTINO" || return 1
+    for archivo in "${ARCHIVOS[@]}"; do
+        clave=${archivo##*/}
+        (( INSENSIBLE )) && clave=${clave,,}
+        nombres["$clave"]=1
+    done
+    inventario "$ORIGEN" || return 1
+    for archivo in "${ARCHIVOS[@]}"; do
+        nombre=${archivo##*/}; clave=$nombre
+        (( INSENSIBLE )) && clave=${clave,,}
+        if [[ ${nombres["$clave"]+x} ]]; then
+            objetivo="$DESTINO/$DUP_DIR/$nombre"
+        else
+            objetivo="$DESTINO/${archivo#"$ORIGEN/"}"
+            nombres["$clave"]=1
+        fi
+        plan_agregar "$archivo" "$objetivo" mover || return 1
+    done
+}
+
+plan_hash() {
+    local archivo tamano digest clave original nombre
+    local -A cantidades=() tamanos=() hashes=() originales=()
+    inventario "$DESTINO" || return 1
+    for archivo in "${ARCHIVOS[@]}"; do
+        tamano=$(stat -c %s -- "$archivo") || return 1
+        tamanos["$archivo"]=$tamano
+        cantidades["$tamano"]=$(( ${cantidades["$tamano"]:-0} + 1 ))
+    done
+    printf '%bAnalizando SHA-256 de archivos con tamaños repetidos...%b\n' "$GRAY" "$NC"
+    local LC_ALL=C
+    for archivo in "${ARCHIVOS[@]}"; do
+        tamano=${tamanos["$archivo"]}
+        (( cantidades["$tamano"] > 1 )) || continue
+        # Leer desde stdin evita el formato escapado de sha256sum con nombres especiales.
+        digest=$(sha256sum < "$archivo") || return 1
+        clave="${digest%% *}:$tamano"
+        hashes["$archivo"]=$clave
+        original=${originales["$clave"]:-}
+        if [[ -z $original || ${archivo##*/} < ${original##*/} ]]; then
+            originales["$clave"]=$archivo
+        fi
+    done
+    for archivo in "${ARCHIVOS[@]}"; do
+        [[ ${hashes["$archivo"]+x} ]] || continue
+        clave=${hashes["$archivo"]}; original=${originales["$clave"]}
+        [[ $archivo != "$original" ]] || continue
+        if ! cmp -s -- "$original" "$archivo"; then
+            ui_error "Los contenidos dejaron de coincidir: $archivo"; return 1
+        fi
+        nombre="${original##*/}---${archivo##*/}"
+        plan_agregar "$archivo" "$DESTINO/$DUP_DIR/$nombre" mover "$original" || return 1
+    done
+}
+
+########################################
+# EJECUCIÓN
+########################################
+plan_mostrar() {
+    local i
+    printf '\n%bPlan: %d archivo(s)%b\n' "$CYAN" "${#ORIGENES[@]}" "$NC"
+    for i in "${!ORIGENES[@]}"; do
+        printf '  [%s] %q → %q\n' "${ACCIONES[i]}" "${ORIGENES[i]}" "${DESTINOS[i]}"
+    done
+}
+
+copiar_seguro() {
+    local archivo=$1 objetivo=$2 temporal
+    # Escribir primero en la misma carpeta para no dejar una copia incompleta
+    # con el nombre final ni sobrescribir si aparece una colisión imprevista.
+    temporal=$(mktemp -- "${objetivo%/*}/.deduplicar.XXXXXX") || return 1
+    if cp -pT -- "$archivo" "$temporal" &&
+       mv -nT -- "$temporal" "$objetivo" && ! existe "$temporal"; then
+        return 0
+    fi
+    rm -f -- "$temporal"
+    ui_error "No se pudo completar la copia: $archivo"
+    return 1
+}
+
+plan_ejecutar() {
+    local i archivo objetivo referencia ejecutados=0 fallos=0
+    local total=${#ORIGENES[@]} raiz
+    raiz=$DESTINO
+    [[ $MODO != unir ]] || raiz=$ORIGEN
+    for i in "${!ORIGENES[@]}"; do
+        archivo=${ORIGENES[i]}; objetivo=${DESTINOS[i]}; referencia=${REFERENCIAS[i]}
+        printf '  [%d/%d] %q\n' "$((i+1))" "$total" "$archivo"
+        if ! ruta_segura "$raiz" "$archivo" || [[ ! -f $archivo || -L $archivo ]] ||
+           ! ruta_segura "$DESTINO" "$objetivo" || existe "$objetivo"; then
+            ui_error "El origen o destino cambió; se conserva el archivo."
+            ((fallos+=1)); continue
+        fi
+        if [[ -n $referencia ]] &&
+           { ! ruta_segura "$raiz" "$referencia" || [[ ! -f $referencia || -L $referencia ]] ||
+             ! cmp -s -- "$referencia" "$archivo"; }; then
+            ui_error "El original cambió; se conserva el archivo."
+            ((fallos+=1)); continue
+        fi
+        if ! mkdir -p -- "${objetivo%/*}"; then ((fallos+=1)); continue; fi
+        if [[ ${ACCIONES[i]} == copiar ]]; then
+            if copiar_seguro "$archivo" "$objetivo"; then ((ejecutados+=1)); else ((fallos+=1)); fi
+        else
+            # -T impide que un directorio aparecido después del plan absorba el archivo.
+            # -n nunca sobrescribe, pero GNU mv puede informar éxito al omitir.
+            if mv -nT -- "$archivo" "$objetivo" && ! existe "$archivo"; then
+                ((ejecutados+=1))
+            else
+                ui_error "No se movió el archivo: $archivo"; ((fallos+=1))
+            fi
+        fi
+    done
+    printf '\n%bCompletados: %d%b  |  %bFallos: %d%b\n' "$GREEN" "$ejecutados" "$NC" "$RED" "$fallos" "$NC"
+    (( fallos == 0 ))
+}
+
+ejecutar_modo() {
+    local respuesta
+    plan_reiniciar
+    if [[ $MODO == unir ]]; then
+        ruta_canonica "$ORIGEN" ORIGEN && ruta_canonica "$DESTINO" DESTINO || return 1
+    else
+        ruta_canonica "$DIRECTORIO" DESTINO || return 1
+    fi
+    # Evitar escribir en una cuarentena preexistente que sea enlace o archivo.
+    ruta_segura "$DESTINO" "$DESTINO/$DUP_DIR/prueba" || return 1
+    case $MODO in
+        frase) plan_frase || return 1 ;;
+        unir) plan_unir || return 1 ;;
+        hash) plan_hash || return 1 ;;
+        *) return 2 ;;
+    esac
+    plan_mostrar
+    if (( SIMULAR )); then printf 'Simulación: no se modificó ningún archivo.\n'; return 0; fi
+    if (( ${#ORIGENES[@]} == 0 )); then printf 'No hay coincidencias.\n'; return 0; fi
+    if (( ! CONFIRMADO )); then
+        if [[ ! -t 0 ]]; then
+            ui_error "Para ejecutar sin terminal, usá --yes o --dry-run."; return 2
+        fi
+        while :; do
+            ui_item 1 'Ejecutar plan'
+            ui_item '*' 'Volver / cancelar'
+            ui_item 0 'Salir'
+            ui_item '?' 'Ayuda'
+            printf '    Opción: '
+            IFS= read -r respuesta || return 0
+            case $respuesta in
+                1) break ;;
+                0) exit 0 ;;
+                '*') printf 'Operación cancelada.\n'; return 0 ;;
+                '?') ui_ayuda ;;
+                *) ui_error 'Opción inválida.' ;;
+            esac
+        done
+    fi
+    plan_ejecutar
+}
+
+########################################
+# MENÚ Y CLI
+########################################
+ui_pedir() {
+    local -n valor=$1
+    local mensaje=$2 entrada
+    while :; do
+        printf '\n    %s (0=salir, *=volver, ?=ayuda): ' "$mensaje"
+        IFS= read -r entrada || return 1
+        case $entrada in
+            0) exit 0 ;;
+            '*') return 1 ;;
+            '?') ui_ayuda ;;
+            *) if [[ -n $entrada ]]; then valor=$entrada; return 0; fi
+               ui_error 'Ingresá un valor.' ;;
+        esac
+    done
+}
+
+ui_elegir() {
+    local -n valor=$1
+    local primero=$2 segundo=$3 entrada
+    while :; do
+        ui_item 1 "$primero (predeterminado)"
+        ui_item 2 "$segundo"
+        ui_item '*' 'Volver'; ui_item 0 'Salir'; ui_item '?' 'Ayuda'
+        printf '    Opción [1]: '
+        IFS= read -r entrada || return 1
+        case $entrada in
+            ''|1) valor=1; return 0 ;;
+            2) valor=0; return 0 ;;
+            0) exit 0 ;;
+            '*') return 1 ;;
+            '?') ui_ayuda ;;
+            *) ui_error 'Opción inválida.' ;;
+        esac
+    done
+}
+
+ui_menu() {
+    local opcion ruta sensible
+    while :; do
+        ui_cabecera
+        ui_item 1 'Separar por frase literal'
+        ui_item 2 'Separar ignorando mayúsculas'
+        ui_item 3 'Unir directorios'
+        ui_item 4 'Deduplicar por contenido (SHA-256)'
+        ui_item 5 'Cambiar directorio de trabajo'
+        ui_item 6 'Alternar recorrido recursivo'
+        ui_item '?' 'Ayuda'; ui_item 0 'Salir'
+        printf '\n    %b[TIP]%b Los duplicados se guardan en %s/\n' "$GREEN" "$NC" "$DUP_DIR"
+        printf '    🗿%s⭕ ' "${USER:-usuario}"
+        IFS= read -r opcion || return 0
+        case $opcion in
+            1|2)
+                ui_cabecera; MODO=frase; INSENSIBLE=0
+                [[ $opcion == 1 ]] || INSENSIBLE=1
+                ui_pedir FRASE 'Frase en el nombre' || continue
+                ui_elegir COPIAR 'Copiar' 'Mover' || continue
+                ejecutar_modo || ui_error 'Operación incompleta.'
+                ui_pausa ;;
+            3)
+                ui_cabecera; MODO=unir
+                ui_pedir DESTINO 'Directorio destino (originales)' || continue
+                ui_pedir ORIGEN 'Directorio origen' || continue
+                ui_elegir sensible 'Distinguir mayúsculas' 'Ignorar mayúsculas' || continue
+                INSENSIBLE=$((1-sensible))
+                ejecutar_modo || ui_error 'Operación incompleta.'
+                ui_pausa ;;
+            4)
+                ui_cabecera; MODO=hash
+                ejecutar_modo || ui_error 'Operación incompleta.'
+                ui_pausa ;;
+            5)
+                ui_cabecera
+                ui_pedir ruta 'Directorio de trabajo (ruta absoluta o relativa)' || continue
+                if ruta_canonica "$ruta" ruta; then DIRECTORIO=$ruta; else ui_pausa; fi ;;
+            6) RECURSIVO=$((1-RECURSIVO)) ;;
+            '?') ui_cabecera; ui_ayuda; ui_pausa ;;
+            0) return 0 ;;
+            *) ui_error 'Opción inválida.'; ui_pausa ;;
+        esac
+    done
+}
+
+cli() {
+    local -a args=()
+    local opcion opciones=1 accion_definida=0
+    while (( $# )); do
+        opcion=$1; shift
+        if (( ! opciones )); then args+=("$opcion"); continue; fi
+        case $opcion in
+            --literal|--ignorar-mayusculas)
+                [[ -z $MODO && $# -gt 0 ]] || { ui_error 'Falta frase o hay más de un modo.'; return 2; }
+                MODO=frase; FRASE=$1; shift
+                [[ $opcion == --literal ]] || INSENSIBLE=1 ;;
+            --unir|--hash)
+                [[ -z $MODO ]] || { ui_error 'Seleccioná un único modo.'; return 2; }
+                MODO=${opcion#--} ;;
+            -r|--recursivo) RECURSIVO=1 ;;
+            -i) INSENSIBLE=1 ;;
+            --copiar|--mover)
+                (( ! accion_definida )) || { ui_error 'Seleccioná copiar o mover, no ambos.'; return 2; }
+                accion_definida=1; COPIAR=1
+                [[ $opcion == --copiar ]] || COPIAR=0 ;;
+            --dry-run) SIMULAR=1 ;;
+            -y|--yes) CONFIRMADO=1 ;;
+            --) opciones=0 ;;
+            -*) ui_error "Opción desconocida: $opcion"; return 2 ;;
+            *) args+=("$opcion") ;;
+        esac
+    done
+    case $MODO in
+        frase|hash)
+            (( ${#args[@]} <= 1 )) || { ui_error 'Se admite un directorio.'; return 2; }
+            DIRECTORIO=${args[0]:-.}
+            [[ $MODO == frase || ( $accion_definida == 0 && $INSENSIBLE == 0 ) ]] ||
+                { ui_error 'El hash no admite opciones de frase ni -i.'; return 2; } ;;
+        unir)
+            (( ${#args[@]} == 2 && ! accion_definida )) ||
+                { ui_error 'Uso: --unir ORIGEN DESTINO [-i]'; return 2; }
+            ORIGEN=${args[0]}; DESTINO=${args[1]} ;;
+        *) ui_error 'Seleccioná un modo (ver --help).'; return 2 ;;
+    esac
+    ejecutar_modo
+}
+
+main() {
+    local dep
+    if [[ ${1:-} == --help || ${1:-} == -h ]]; then ui_ayuda; return 0; fi
+    if [[ ${1:-} == --version ]]; then printf '%s\n' "$VERSION"; return 0; fi
+    for dep in find sort realpath mktemp rm stat sha256sum cmp mkdir cp mv; do requerir_comando "$dep" || return 127; done
+    if (( $# )); then cli "$@"; else
+        [[ -t 0 ]] || { ui_error 'Usá --help o ejecutá desde una terminal.'; return 2; }
+        ruta_canonica "." DIRECTORIO || return 1
+        ui_menu
+    fi
+}
+
+main "$@"
