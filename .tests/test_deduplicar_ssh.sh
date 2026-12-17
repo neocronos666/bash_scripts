@@ -128,3 +128,16 @@ grep -q 'Completados: 2' "$TMP/salida"
 [[ -f "$TMP/remote/extraidos/.DUPLICADOS/Juego---extraidos/Juego.bin" ]]
 comprobar_limpieza
 printf 'OK archivos extraídos remotos, CUE y BIN en conjunto\n'
+
+# La unión por hash conserva el original catalogado en el equipo remoto.
+mkdir -p "$TMP/remote/unionhash/o" "$TMP/remote/unionhash/d"
+printf rom > "$TMP/remote/unionhash/d/Zelda catalogado.zip"
+printf rom > "$TMP/remote/unionhash/o/A.zip"
+printf otro > "$TMP/remote/unionhash/o/Nuevo.zip"
+ejecutar_pty $'~/unionhash/d\n3\n\n~/unionhash/o\n3\n1\n1\n\n0\n' --ssh mi-alias
+grep -q 'Completados: 2' "$TMP/salida"
+[[ $(cat "$TMP/remote/unionhash/d/Zelda catalogado.zip") == rom ]]
+[[ -f "$TMP/remote/unionhash/d/.DUPLICADOS/A.zip" && -f "$TMP/remote/unionhash/d/Nuevo.zip" ]]
+[[ ! -e "$TMP/remote/unionhash/o/A.zip" && ! -e "$TMP/remote/unionhash/o/Nuevo.zip" ]]
+comprobar_limpieza
+printf 'OK unión remota por hash preservando destino\n'

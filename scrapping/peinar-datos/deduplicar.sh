@@ -4,7 +4,7 @@ set -o errexit
 set -o pipefail
 set -o nounset
 
-VERSION="0.4.0"
+VERSION="0.5.0"
 VOLVER_EQUIPO=42
 DUP_DIR=".DUPLICADOS"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -20,6 +20,9 @@ fi
 
 declare -a ARCHIVOS=() ORIGENES=() DESTINOS=() ACCIONES=() REFERENCIAS=()
 declare -A RESERVADOS=() GRUPOS_COMPRIMIDOS=() PRESERVADOS_COMPRIMIDOS=()
+declare -A UNION_FIRMAS=()
+UNION_NORIGEN=0 UNION_NDESTINO=0
+UNION_CRITERIO=nombre UNION_CONFLICTO=separar
 MODO="" FRASE="" DIRECTORIO="." ORIGEN="" DESTINO=""
 RECURSIVO=0 INSENSIBLE=0 COPIAR=1 SIMULAR=0 CONFIRMADO=0
 SESION_REMOTA=0
@@ -60,7 +63,7 @@ Uso:
   deduplicar.sh                                 Menú interactivo
   deduplicar.sh --literal FRASE [DIRECTORIO] [--copiar|--mover]
   deduplicar.sh --ignorar-mayusculas FRASE [DIRECTORIO] [--copiar|--mover]
-  deduplicar.sh --unir ORIGEN DESTINO [-i]
+  deduplicar.sh --unir ORIGEN DESTINO [-i] [--por-hash|--por-nombre-o-hash]
   deduplicar.sh --hash [DIRECTORIO]
   deduplicar.sh --comprimidos [DIRECTORIO] --mover-comprimido|--mover-carpeta
   deduplicar.sh --comprimidos [DIRECTORIO] --archivos --mover-comprimido
@@ -71,6 +74,10 @@ Uso:
 Opciones:
   -r, --recursivo       Incluir subdirectorios (por defecto, solo el nivel actual).
   -i                   Ignorar mayúsculas en la unión.
+  --por-hash           Unión por contenido SHA-256; el destino tiene prioridad.
+  --por-nombre-o-hash  Unión por nombre o contenido SHA-256.
+  --conflicto-renombrar Incorporar con otro nombre los conflictos de nombre
+                       y distinto contenido (solo --por-hash).
   --mover-comprimido   Cuarentena de archivos comprimidos (modo comprimidos).
   --mover-carpeta      Cuarentena de carpetas extraídas (modo comprimidos).
   --archivos           Comparar comprimidos con archivos sueltos, no carpetas.
@@ -88,6 +95,13 @@ Reglas:
   • La unión compara nombres completos, aun en subdirectorios con -r.
     Los archivos nuevos conservan su ruta relativa; los duplicados se concentran
     en .DUPLICADOS. No se eliminan directorios de origen ni enlaces.
+  • En unión por hash, se comparan tamaños primero y luego SHA-256 de
+    candidatos. Los archivos del destino nunca se mueven ni renombran.
+    También se comparan con los nuevos archivos aceptados del origen.
+    Los conflictos de nombre con contenido distinto se separan por defecto;
+    --conflicto-renombrar permite conservarlos con sufijo antes de la extensión.
+    En nombre-o-hash, toda coincidencia de nombre se separa.
+    Se cotejan inventarios y firmas antes de iniciar la ejecución.
   • El hash conserva el primer nombre en orden alfabético byte a byte (C);
     si coinciden los nombres, conserva la primera ruta. Usa tamaño y SHA-256,
     verificando el contenido con cmp antes de mover.
@@ -175,6 +189,7 @@ ruta_segura() {
 
 plan_reiniciar() {
     ORIGENES=() DESTINOS=() ACCIONES=() REFERENCIAS=() RESERVADOS=() GRUPOS_COMPRIMIDOS=() PRESERVADOS_COMPRIMIDOS=()
+    UNION_FIRMAS=() UNION_NORIGEN=0 UNION_NDESTINO=0
 }
 
 plan_agregar() {
@@ -221,6 +236,10 @@ plan_unir() {
     if [[ $ORIGEN == "$DESTINO" || $ORIGEN == "$DESTINO/"* || $DESTINO == "$ORIGEN/"* ]]; then
         ui_error "Origen y destino deben ser directorios separados, no anidados."; return 1
     fi
+    if [[ $UNION_CRITERIO != nombre ]]; then
+        plan_unir_hash
+        return $?
+    fi
     inventario "$DESTINO" || return 1
     for archivo in "${ARCHIVOS[@]}"; do
         clave=${archivo##*/}
@@ -238,6 +257,158 @@ plan_unir() {
             nombres["$clave"]=1
         fi
         plan_agregar "$archivo" "$objetivo" mover || return 1
+    done
+}
+
+# La firma detecta cambios de archivo entre el inventario y la ejecución
+# sin tener que volver a leer todos los archivos grandes.
+unir_firma() {
+    [[ -f $1 && ! -L $1 ]] || return 1
+    LC_ALL=C stat -c '%s|%d|%i|%y' -- "$1"
+}
+
+unir_clave_nombre() {
+    local -n salida_nombre=$2
+    salida_nombre=$1
+    (( ! INSENSIBLE )) || salida_nombre=${salida_nombre,,}
+}
+
+# Comprobar los componentes del destino y las reservas del plan.
+# No emitir errores aquí: una colisión puede resolverse en cuarentena.
+unir_padre_libre() {
+    local padre=${1%/*}
+    while [[ $padre != "$DESTINO" ]]; do
+        if [[ -L $padre || ( -e $padre && ! -d $padre ) || ${RESERVADOS["$padre"]+x} ]]; then
+            return 1
+        fi
+        padre=${padre%/*}
+    done
+    [[ -d $DESTINO && ! -L $DESTINO ]]
+}
+
+unir_objetivo_libre() {
+    local objetivo=$1
+    ! existe "$objetivo" && [[ ! ${RESERVADOS["$objetivo"]+x} ]] &&
+        unir_padre_libre "$objetivo"
+}
+
+unir_renombrar() {
+    local ruta_original=$1
+    local -n nombres_usados=$2 nombres_entrantes=$3 objetivo_nuevo=$4
+    local nombre=${ruta_original##*/} padre=${ruta_original%/*} base extension="" candidato clave contador=2
+    unir_padre_libre "$ruta_original" || return 1
+    base=$nombre
+    if [[ $nombre == *.* && $nombre != *. && -n ${nombre%.*} ]]; then
+        base=${nombre%.*}; extension=.${nombre##*.}
+    fi
+    while :; do
+        candidato="$base---$contador$extension"
+        unir_clave_nombre "$candidato" clave
+        if [[ ! ${nombres_usados["$clave"]+x} && ! ${nombres_entrantes["$clave"]+x} ]] &&
+           unir_objetivo_libre "$padre/$candidato" &&
+           [[ ! -d "$ORIGEN/${padre#"$DESTINO"}/$candidato" ]]; then
+            objetivo_nuevo="$padre/$candidato"
+            return 0
+        fi
+        ((contador+=1))
+    done
+}
+
+plan_unir_hash() {
+    local archivo nombre clave objetivo firma tamano digest huella referencia accion
+    local original hashes_calculados=0
+    local -a destino_archivos=() origen_archivos=()
+    local -A cantidad_destino=() cantidad_origen=() nombres=() nombres_origen=()
+    local -A representante_actual=() representante_final=()
+
+    inventario "$DESTINO" || return 1
+    destino_archivos=("${ARCHIVOS[@]}"); UNION_NDESTINO=${#destino_archivos[@]}
+    inventario "$ORIGEN" || return 1
+    origen_archivos=("${ARCHIVOS[@]}"); UNION_NORIGEN=${#origen_archivos[@]}
+    printf '%bInventario: %d archivo(s) en destino, %d en origen. El destino tiene prioridad.%b\n' \
+        "$WHITE" "$UNION_NDESTINO" "$UNION_NORIGEN" "$NC"
+    for archivo in "${destino_archivos[@]}"; do
+        firma=$(unir_firma "$archivo") || return 1
+        UNION_FIRMAS["$archivo"]=$firma; tamano=${firma%%|*}
+        cantidad_destino["$tamano"]=$((${cantidad_destino["$tamano"]:-0}+1))
+        unir_clave_nombre "${archivo##*/}" clave; nombres["$clave"]=1
+    done
+    for archivo in "${origen_archivos[@]}"; do
+        firma=$(unir_firma "$archivo") || return 1
+        UNION_FIRMAS["$archivo"]=$firma; tamano=${firma%%|*}
+        cantidad_origen["$tamano"]=$((${cantidad_origen["$tamano"]:-0}+1))
+        unir_clave_nombre "${archivo##*/}" clave; nombres_origen["$clave"]=1
+    done
+
+    printf '%bAnalizando SHA-256 de archivos con tamaños coincidentes...%b\n' "$WHITE" "$NC"
+    # Indexar primero el destino. Si ya contiene duplicados, no se modifican.
+    for archivo in "${destino_archivos[@]}"; do
+        firma=${UNION_FIRMAS["$archivo"]}; tamano=${firma%%|*}
+        (( ${cantidad_origen["$tamano"]:-0} > 0 )) || continue
+        digest=$(sha256sum < "$archivo") || return 1
+        ((hashes_calculados+=1))
+        huella="${digest%% *}:$tamano"
+        if [[ ! ${representante_actual["$huella"]+x} ]]; then
+            representante_actual["$huella"]=$archivo
+            representante_final["$huella"]=$archivo
+        fi
+    done
+    for archivo in "${origen_archivos[@]}"; do
+        firma=${UNION_FIRMAS["$archivo"]}; tamano=${firma%%|*}
+        nombre=${archivo##*/}; unir_clave_nombre "$nombre" clave
+        objetivo="$DESTINO/${archivo#"$ORIGEN/"}"
+        huella=""; referencia=""; accion=incorporar
+        if (( ${cantidad_destino["$tamano"]:-0} > 0 || ${cantidad_origen["$tamano"]:-0} > 1 )); then
+            digest=$(sha256sum < "$archivo") || return 1
+            ((hashes_calculados+=1))
+            huella="${digest%% *}:$tamano"
+        fi
+        if [[ -n $huella && ${representante_actual["$huella"]+x} ]]; then
+            original=${representante_actual["$huella"]}
+            if ! cmp -s -- "$original" "$archivo"; then
+                ui_error "Coincidencia SHA-256 sin igualdad byte a byte: $archivo"; return 1
+            fi
+            referencia=${representante_final["$huella"]}
+            objetivo="$DESTINO/$DUP_DIR/$nombre"; accion=duplicado-hash
+        elif [[ ${nombres["$clave"]+x} ]] || ! unir_objetivo_libre "$objetivo"; then
+            if [[ $UNION_CRITERIO == nombre-o-hash && ${nombres["$clave"]+x} ]]; then
+                objetivo="$DESTINO/$DUP_DIR/$nombre"; accion=duplicado-nombre
+            elif [[ $UNION_CONFLICTO == renombrar ]] &&
+                 unir_renombrar "$objetivo" nombres nombres_origen objetivo; then
+                accion=incorporar-renombrado
+            else
+                objetivo="$DESTINO/$DUP_DIR/$nombre"; accion=conflicto-nombre-o-ruta
+            fi
+        fi
+        plan_agregar "$archivo" "$objetivo" "$accion" "$referencia" || return 1
+        # Solo los archivos que se incorporarán a la biblioteca son originales
+        # válidos para comparar los siguientes archivos del origen.
+        if [[ $accion == incorporar* ]]; then
+            unir_clave_nombre "${objetivo##*/}" clave; nombres["$clave"]=1
+            if [[ -n $huella ]]; then
+                representante_actual["$huella"]=$archivo
+                representante_final["$huella"]=$objetivo
+            fi
+        fi
+    done
+    printf '%bSHA-256 calculados: %d.%b\n' "$WHITE" "$hashes_calculados" "$NC"
+}
+
+unir_prevalidar() {
+    local raiz archivo firma cantidad
+    for raiz in "$DESTINO" "$ORIGEN"; do
+        inventario "$raiz" || return 1
+        cantidad=$UNION_NORIGEN
+        [[ $raiz != "$DESTINO" ]] || cantidad=$UNION_NDESTINO
+        if (( ${#ARCHIVOS[@]} != cantidad )); then
+            ui_error "Cambió el inventario de $raiz; recalculá la unión."; return 1
+        fi
+        for archivo in "${ARCHIVOS[@]}"; do
+            firma=$(unir_firma "$archivo") || return 1
+            if [[ ${UNION_FIRMAS["$archivo"]:-} != "$firma" ]]; then
+                ui_error "Cambió el archivo desde el análisis: $archivo"; return 1
+            fi
+        done
     done
 }
 
@@ -481,12 +652,26 @@ plan_comprimidos() {
 ########################################
 plan_mostrar() {
     local i
+    local nuevos=0 duplicados=0 conflictos=0 renombrados=0
     local etiqueta='archivo(s)'
     [[ $MODO != comprimidos ]] || etiqueta='elemento(s)'
     printf '\n%bPlan: %d %s%b\n' "$CYAN" "${#ORIGENES[@]}" "$etiqueta" "$NC"
     for i in "${!ORIGENES[@]}"; do
         printf '  [%s] %q → %q\n' "${ACCIONES[i]}" "${ORIGENES[i]}" "${DESTINOS[i]}"
+        if [[ ${ACCIONES[i]} == duplicado-hash ]]; then
+            printf '      Conservado: %q\n' "${REFERENCIAS[i]}"
+        fi
+        case ${ACCIONES[i]} in
+            incorporar) ((nuevos+=1)) ;;
+            incorporar-renombrado) ((renombrados+=1)) ;;
+            duplicado-*) ((duplicados+=1)) ;;
+            conflicto-*) ((conflictos+=1)) ;;
+        esac
     done
+    if [[ $MODO == unir && $UNION_CRITERIO != nombre ]]; then
+        printf '%bIncorporar: %d (renombrados: %d)%b | %bDuplicados: %d | Conflictos: %d%b\n' \
+            "$GREEN" "$((nuevos+renombrados))" "$renombrados" "$NC" "$YELLOW" "$duplicados" "$conflictos" "$NC"
+    fi
 }
 
 copiar_seguro() {
@@ -505,12 +690,23 @@ copiar_seguro() {
 
 plan_validar_item() {
     local raiz=$1 archivo=$2 objetivo=$3 accion=$4 referencia=$5
+    local firma
     ruta_segura "$raiz" "$archivo" && ruta_segura "$DESTINO" "$objetivo" &&
         ! existe "$objetivo" && [[ ! -L $archivo ]] || return 1
     if [[ $accion == mover-carpeta ]]; then
         [[ -d $archivo ]] || return 1
     else
         [[ -f $archivo ]] || return 1
+    fi
+    if [[ $MODO == unir && $UNION_CRITERIO != nombre ]]; then
+        firma=$(unir_firma "$archivo") || return 1
+        [[ $firma == "${UNION_FIRMAS["$archivo"]:-}" ]] || return 1
+        [[ -n $referencia ]] || return 0
+        # Un duplicado SHA puede depender de un archivo ya presente en el
+        # destino o de uno que se acaba de incorporar en un paso anterior.
+        ruta_segura "$DESTINO" "$referencia" && [[ -f $referencia && ! -L $referencia ]] &&
+            cmp -s -- "$referencia" "$archivo"
+        return $?
     fi
     [[ -n $referencia ]] || return 0
     ruta_segura "$raiz" "$referencia" && [[ ! -L $referencia ]] || return 1
@@ -529,10 +725,23 @@ plan_ejecutar() {
     local i archivo objetivo referencia padre grupo ejecutados=0 fallos=0
     local -A grupos_creados=()
     local total=${#ORIGENES[@]} raiz
+    local detener_ante_fallo=0
     raiz=$DESTINO
     [[ $MODO != unir ]] || raiz=$ORIGEN
+    if [[ $MODO == unir && $UNION_CRITERIO != nombre ]]; then
+        detener_ante_fallo=1
+        unir_prevalidar || return 1
+        for i in "${!ORIGENES[@]}"; do
+            # Los originales de origen aún no se movieron al destino: su
+            # comparación byte a byte se repetirá al efectuar cada movimiento.
+            if ! plan_validar_item "$raiz" "${ORIGENES[i]}" "${DESTINOS[i]}" "${ACCIONES[i]}" ""; then
+                ui_error "El plan cambió; no se movió ningún elemento: ${ORIGENES[i]}"; return 1
+            fi
+        done
+    fi
     # Prevalidar el plan completo antes de mover partes o carpetas.
     if [[ $MODO == comprimidos ]]; then
+        detener_ante_fallo=1
         for referencia in "${!PRESERVADOS_COMPRIMIDOS[@]}"; do
             if ! ruta_segura "$raiz" "$referencia" || [[ -L $referencia ]] ||
                { [[ ${PRESERVADOS_COMPRIMIDOS["$referencia"]} == d ]] && [[ ! -d $referencia ]]; } ||
@@ -557,7 +766,7 @@ plan_ejecutar() {
         printf '  [%d/%d] %q\n' "$((i+1))" "$total" "$archivo"
         if ! plan_validar_item "$raiz" "$archivo" "$objetivo" "${ACCIONES[i]}" "$referencia"; then
             ui_error "El origen, referencia o destino cambió; se conserva el elemento."
-            ((fallos+=1)); [[ $MODO != comprimidos ]] || break; continue
+            ((fallos+=1)); (( ! detener_ante_fallo )) || break; continue
         fi
         padre=${objetivo%/*}
         if [[ ${GRUPOS_COMPRIMIDOS["$padre"]+x} && ! ${grupos_creados["$padre"]+x} ]]; then
@@ -568,7 +777,7 @@ plan_ejecutar() {
             fi
             grupos_creados["$padre"]=1
         elif ! mkdir -p -- "$padre"; then
-            ((fallos+=1)); [[ $MODO != comprimidos ]] || break; continue
+            ((fallos+=1)); (( ! detener_ante_fallo )) || break; continue
         fi
         if [[ ${ACCIONES[i]} == copiar ]]; then
             if copiar_seguro "$archivo" "$objetivo"; then ((ejecutados+=1)); else ((fallos+=1)); fi
@@ -579,13 +788,13 @@ plan_ejecutar() {
                 ((ejecutados+=1))
             else
                 ui_error "No se movió el elemento: $archivo"; ((fallos+=1))
-                [[ $MODO != comprimidos ]] || break
+                (( ! detener_ante_fallo )) || break
             fi
         fi
     done
     printf '\n%bCompletados: %d%b  |  %bFallos: %d%b\n' "$GREEN" "$ejecutados" "$NC" "$RED" "$fallos" "$NC"
-    if [[ $MODO == comprimidos ]] && (( fallos > 0 )); then
-        printf '%b[AVISO] Plan interrumpido. Pendientes: %d; los movimientos completados se conservan. Revisá los grupos antes de reintentar.%b\n' \
+    if (( detener_ante_fallo && fallos > 0 )); then
+        printf '%b[AVISO] Plan interrumpido. Pendientes: %d; los movimientos completados se conservan. Revisá el resultado antes de reintentar.%b\n' \
             "$YELLOW" "$((total-ejecutados-fallos))" "$NC"
     fi
     (( fallos == 0 ))
@@ -781,8 +990,38 @@ ui_inicio() {
     done
 }
 
+ui_unir_criterio() {
+    local seleccion separar
+    UNION_CRITERIO=nombre; UNION_CONFLICTO=separar; INSENSIBLE=0
+    while :; do
+        printf '%bCriterio de detección de duplicados (el destino tiene prioridad)%b\n' "$CYAN" "$NC"
+        ui_item 1 'Nombre completo (predeterminado)' "$GREEN"
+        ui_item 2 'Nombre completo ignorando mayúsculas' "$GREEN"
+        ui_item 3 'Contenido (SHA-256)' "$YELLOW"
+        ui_item 4 'Nombre o contenido (SHA-256)' "$YELLOW"
+        ui_item '*' 'Volver' "$CYAN"; ui_item 0 'Salir' "$RED"; ui_item '?' 'Ayuda' "$WHITE"
+        printf '    Opción [1]: '
+        IFS= read -r seleccion || return 1
+        case $seleccion in
+            1|'') return 0 ;;
+            2) INSENSIBLE=1; return 0 ;;
+            3)
+                UNION_CRITERIO=hash
+                printf '%bSi coincide el nombre pero no el contenido:%b\n' "$YELLOW" "$NC"
+                ui_elegir separar 'Separar conflicto en .DUPLICADOS/' 'Incorporar con nombre alternativo' || return 1
+                (( separar )) || UNION_CONFLICTO=renombrar
+                return 0 ;;
+            4) UNION_CRITERIO=nombre-o-hash; return 0 ;;
+            '*') return 1 ;;
+            0) exit 0 ;;
+            '?') ui_ayuda ;;
+            *) ui_error 'Opción inválida.' ;;
+        esac
+    done
+}
+
 ui_menu() {
-    local opcion sensible buscar_carpeta
+    local opcion buscar_carpeta
     while :; do
         ui_cabecera
         # Mantener los números conocidos y agrupar por finalidad.
@@ -814,10 +1053,9 @@ ui_menu() {
                 ui_pausa ;;
             3)
                 ui_cabecera; MODO=unir
-                ui_pedir DESTINO 'Directorio destino (originales)' || continue
+                ui_pedir DESTINO 'Directorio destino (originales)' "$DIRECTORIO" || continue
                 ui_pedir ORIGEN 'Directorio origen' || continue
-                ui_elegir sensible 'Distinguir mayúsculas' 'Ignorar mayúsculas' || continue
-                INSENSIBLE=$((1-sensible))
+                ui_unir_criterio || continue
                 ejecutar_modo || ui_error 'Operación incompleta.'
                 ui_pausa ;;
             4)
@@ -865,6 +1103,10 @@ cli() {
                 MODO=${opcion#--} ;;
             -r|--recursivo) RECURSIVO=1 ;;
             -i) INSENSIBLE=1 ;;
+            --por-hash|--por-nombre-o-hash)
+                [[ $UNION_CRITERIO == nombre ]] || { ui_error 'Seleccioná un único criterio de unión.'; return 2; }
+                UNION_CRITERIO=${opcion#--por-} ;;
+            --conflicto-renombrar) UNION_CONFLICTO=renombrar ;;
             --copiar|--mover)
                 (( ! accion_definida )) || { ui_error 'Seleccioná copiar o mover, no ambos.'; return 2; }
                 accion_definida=1; COPIAR=1
@@ -887,6 +1129,12 @@ cli() {
     if [[ $MODO != comprimidos ]] && { (( DUP_COMPRIMIDO != -1 )) || [[ $TIPO_EXTRAIDO == archivos ]]; }; then
         ui_error 'La elección de extraídos/comprimidos solo se admite en --comprimidos.'; return 2
     fi
+    if [[ $MODO != unir && ( $UNION_CRITERIO != nombre || $UNION_CONFLICTO != separar ) ]]; then
+        ui_error 'El criterio de unión solo se admite en --unir.'; return 2
+    fi
+    if [[ $UNION_CONFLICTO == renombrar && $UNION_CRITERIO != hash ]]; then
+        ui_error '--conflicto-renombrar requiere --por-hash.'; return 2
+    fi
     case $MODO in
         comprimidos)
             (( ${#args[@]} <= 1 && ! accion_definida && ! INSENSIBLE && DUP_COMPRIMIDO >= 0 )) ||
@@ -902,7 +1150,7 @@ cli() {
                 { ui_error 'El hash no admite opciones de frase ni -i.'; return 2; } ;;
         unir)
             (( ${#args[@]} == 2 && ! accion_definida )) ||
-                { ui_error 'Uso: --unir ORIGEN DESTINO [-i]'; return 2; }
+                { ui_error 'Uso: --unir ORIGEN DESTINO [-i] [--por-hash|--por-nombre-o-hash]'; return 2; }
             ORIGEN=${args[0]}; DESTINO=${args[1]} ;;
         *) ui_error 'Seleccioná un modo (ver --help).'; return 2 ;;
     esac
